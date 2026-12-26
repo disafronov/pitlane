@@ -415,6 +415,7 @@ func (a *storageChangeAPI) routes() map[string]http.HandlerFunc {
 		"POST /containers/create":               a.createContainer,
 		"POST /containers/init/start":           replyStatus(http.StatusNoContent),
 		"POST /containers/init/wait":            reply(map[string]int{"StatusCode": 0}),
+		"DELETE /containers/init":               replyStatus(http.StatusNoContent),
 		"POST /containers/pitlane-slot-0/start": replyStatus(http.StatusNoContent),
 	}
 	for _, v := range slotVolumes(0) {
