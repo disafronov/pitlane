@@ -52,6 +52,11 @@ func (t *target) launch(lease pool.Lease) {
 		t.m.pool.Abandon(context.Background(), lease)
 		return
 	}
+	if lease.Strict && lease.Runner == "" {
+		// Strict jobs use throwaway cache volumes named after the runner;
+		// the slot's daemon needs them mounted before the runner starts.
+		lease.Runner = "pitlane-" + randomSuffix()
+	}
 	if err := t.m.pool.Prepare(t.ctx, lease); err != nil {
 		t.log.Error("prepare slot", "slot", lease.Slot, "error", err)
 		if !errors.Is(err, pool.ErrSlotRebuilding) {
@@ -121,8 +126,11 @@ func (t *target) startRunner(lease pool.Lease, launched bool) (registered bool, 
 	t.mu.Lock()
 	client, ssID := t.client, t.scaleSetID
 	t.mu.Unlock()
-	name := "pitlane-" + randomSuffix()
-	lease.Runner = name
+	name := lease.Runner
+	if name == "" {
+		name = "pitlane-" + randomSuffix()
+		lease.Runner = name
+	}
 	jit, err := client.generateJIT(t.ctx, name, ssID)
 	if err != nil {
 		return false, fmt.Errorf("generate JIT config: %w", err)

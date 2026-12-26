@@ -233,6 +233,26 @@ func TestLaunchDropsSlotPreparedBeforeStrict(t *testing.T) {
 	}
 }
 
+// A strict runner's throwaway cache volumes are named after it, and the
+// slot daemon mounts them before the job starts: the name must exist before
+// the slot is prepared.
+func TestLaunchNamesStrictRunnerBeforePrepare(t *testing.T) {
+	h := newHarness(t, store.Target{Kind: "org", Owner: "acme", Enabled: true, MaxRunners: 4}, 4)
+	h.t.mu.Lock()
+	h.t.starting, h.t.desired = 1, 1
+	h.t.mu.Unlock()
+	h.t.launch(pool.Lease{Slot: 1, Owner: pool.StrictOwner, Strict: true})
+	waitFor(t, "strict runner started", func() bool { return h.startingCount() == 0 && h.runnerCount() == 1 })
+	got := h.p.snapshot()
+	if len(got.prepared) != 1 || len(got.started) != 1 {
+		t.Fatalf("prepared %d started %d", len(got.prepared), len(got.started))
+	}
+	name := got.prepared[0].Runner
+	if !strings.HasPrefix(name, "pitlane-") || got.started[0].Name != name || got.started[0].Lease.Runner != name {
+		t.Fatalf("prepared runner name %q, started spec %q lease %q", name, got.started[0].Name, got.started[0].Lease.Runner)
+	}
+}
+
 // A registration that cannot be recorded is only logged: the runner works,
 // but the orphan cleanup will not see it.
 func TestStartRunnerWithoutRegistrationRecord(t *testing.T) {
