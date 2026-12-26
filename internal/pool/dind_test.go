@@ -3,8 +3,10 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +64,39 @@ func TestEnsureSlotCreatesMissingSlot(t *testing.T) {
 	}
 	if !slices.Equal(ops.scripts, []string{"docker info >/dev/null 2>&1", "chown 1001:1001 /home/runner/_work"}) {
 		t.Fatalf("scripts: %q", ops.scripts)
+	}
+}
+
+// startDind reports a failing work-directory chown instead of discarding its
+// exit status.
+func TestStartDindChecksWorkdirChown(t *testing.T) {
+	const chownScript = "chown " + runnerUID + " " + workDir
+	for _, tc := range []struct {
+		name    string
+		ops     *fakeSlotOps
+		wantErr string
+	}{
+		{"success", &fakeSlotOps{}, ""},
+		{"nonzero exit", &fakeSlotOps{codes: map[string]int{chownScript: 1}, outputs: map[string]string{chownScript: "operation not permitted"}}, "exit code 1: operation not permitted"},
+		{"exec error", &fakeSlotOps{errs: map[string]error{chownScript: errors.New("exec failed")}}, "exec failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPool("owner", SlotState{Index: 0, Status: statusStarting})
+			p.sops = tc.ops
+			newDockerAPI(t, p, map[string]http.HandlerFunc{
+				"POST /containers/" + slotName(0) + "/start": replyStatus(http.StatusNoContent),
+			})
+			err := p.startDind(context.Background(), Config{}, 0)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("startDind: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("startDind: err %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Contains(tc.ops.scripts, chownScript) {
+				t.Fatalf("chown not attempted: %v", tc.ops.scripts)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -197,8 +198,17 @@ func (p *Pool) startDind(ctx context.Context, cfg Config, i int) error {
 		return err
 	}
 	// The work directory is shared with runner containers (uid 1001).
-	_, _, err := p.ops().exec(ctx, name, "chown "+runnerUID+" "+workDir)
-	return err
+	out, code, err := p.ops().exec(ctx, name, "chown "+runnerUID+" "+workDir)
+	if err != nil {
+		return fmt.Errorf("chown %s in %s: %w", workDir, name, err)
+	}
+	if code != 0 {
+		if msg := strings.TrimSpace(out); msg != "" {
+			return fmt.Errorf("chown %s in %s: exit code %d: %s", workDir, name, code, msg)
+		}
+		return fmt.Errorf("chown %s in %s: exit code %d", workDir, name, code)
+	}
+	return nil
 }
 
 // connectMirror attaches the mirror to the slot's own network so slots never
