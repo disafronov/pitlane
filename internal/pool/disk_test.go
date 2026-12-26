@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -22,6 +23,9 @@ type fakeDisk struct {
 	p       *Pool
 	// observed slot states while a slot is being pruned
 	statusDuring map[int]string
+	// containers mounting managed tool cache volumes (nil: none)
+	toolUsers    []toolCacheMountUser
+	toolUsersErr error
 }
 
 func (f *fakeDisk) freeBytes() (int64, error) { return f.free, f.freeErr }
@@ -44,6 +48,10 @@ func (f *fakeDisk) execSlot(_ context.Context, slot int, script string) error {
 }
 
 func (f *fakeDisk) onDisk(string) bool { return !f.otherFS }
+
+func (f *fakeDisk) toolCacheMountUsers(context.Context) ([]toolCacheMountUser, error) {
+	return f.toolUsers, f.toolUsersErr
+}
 
 func (f *fakeDisk) volumes(context.Context) ([]volInfo, error) { return f.vols, nil }
 
@@ -574,5 +582,179 @@ func TestDockerDiskUsageOfSlotVolumes(t *testing.T) {
 	newDockerAPI(t, p, map[string]http.HandlerFunc{"GET /system/df": replyStatus(http.StatusInternalServerError)})
 	if got := p.DiskUsage(context.Background()); len(got) != 0 {
 		t.Fatalf("on error: %v", got)
+	}
+}
+
+// Under disk pressure an idle slot daemon's tool cache mount may be detached
+// and its volume removed, but only when no active or reserved lease needs it
+// and no other container references it.
+func TestReclaimDiskReclaimsIdleToolCacheSafely(t *testing.T) {
+	const idleVol, busyVol, runnerVol = "pitlane-toolcache-acme", "pitlane-toolcache-other", "pitlane-toolcache-run"
+	for _, tc := range []struct {
+		name      string
+		setup     func(*Pool)
+		users     []toolCacheMountUser
+		wantCalls []string
+	}{
+		{
+			name: "all mounters are idle slots",
+			setup: func(p *Pool) {
+				p.slots[0].toolVol = idleVol
+				p.slots[1].toolVol = idleVol
+				p.slots[2].toolVol = busyVol
+				p.slots[3].toolVol = runnerVol
+			},
+			users: []toolCacheMountUser{
+				{Volume: idleVol, Slot: 0, Daemon: true},
+				{Volume: idleVol, Slot: 1, Daemon: true},
+				{Volume: busyVol, Slot: 2, Daemon: true},
+				{Volume: runnerVol, Slot: 3, Daemon: true},
+				{Volume: runnerVol, Slot: -1}, // a runner container still uses it
+			},
+			wantCalls: []string{"vol:" + idleVol},
+		},
+		{
+			name: "reserved lease on the same idle-looking slot",
+			setup: func(p *Pool) {
+				p.slots[0].toolVol = idleVol
+				p.reserved = map[int]int64{0: 1 << 20}
+			},
+			users: []toolCacheMountUser{{Volume: idleVol, Slot: 0, Daemon: true}},
+		},
+		{
+			name: "another busy daemon mounts the same volume",
+			setup: func(p *Pool) {
+				p.slots[0].toolVol = idleVol
+				p.slots[2].toolVol = idleVol
+			},
+			users: []toolCacheMountUser{
+				{Volume: idleVol, Slot: 0, Daemon: true},
+				{Volume: idleVol, Slot: 2, Daemon: true},
+			},
+		},
+		{
+			name: "unmanaged container uses the volume",
+			setup: func(p *Pool) {
+				p.slots[0].toolVol = idleVol
+			},
+			users: []toolCacheMountUser{
+				{Volume: idleVol, Slot: 0, Daemon: true},
+				{Volume: idleVol, Slot: -1},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPool("owner",
+				SlotState{Index: 0, Status: statusReady, Owner: "acme"},
+				SlotState{Index: 1, Status: statusReady, Owner: "acme"},
+				SlotState{Index: 2, Status: statusBusy, Owner: "other"},
+				SlotState{Index: 3, Status: statusBusy, Owner: "run"},
+			)
+			tc.setup(p)
+			ops := &fakeSlotOps{}
+			p.sops = ops
+			f := newFake(p, 1*gib)
+			f.vols = []volInfo{
+				{Name: idleVol, Size: 10 * gib, InUse: true},
+				{Name: busyVol, Size: 20 * gib, InUse: true},
+				{Name: runnerVol, Size: 30 * gib, InUse: true},
+			}
+			f.toolUsers = tc.users
+			f.freed[idleVol] = 10 * gib
+			p.chowned[idleVol] = true
+			n := p.reclaimDisk(context.Background(), 5*gib, f)
+			var gotVols []string
+			for _, c := range f.calls {
+				if strings.HasPrefix(c, "vol:") {
+					gotVols = append(gotVols, c)
+				}
+			}
+			if !slices.Equal(gotVols, tc.wantCalls) {
+				t.Fatalf("removed volumes %v, want %v (all calls %v)", gotVols, tc.wantCalls, f.calls)
+			}
+			if len(tc.wantCalls) == 0 {
+				if len(ops.syncVols) != 0 || n != 0 {
+					t.Fatalf("reclaimed a needed tool cache: synced %v freed %d", ops.syncVols, n)
+				}
+				return
+			}
+			if n != 10*gib {
+				t.Fatalf("freed %d, want 10 GiB", n)
+			}
+			if len(ops.syncVols) != 2 || ops.syncVols[0] != "" || ops.syncVols[1] != "" {
+				t.Fatalf("idle daemons were not detached one by one: synced %v", ops.syncVols)
+			}
+			for _, i := range []int{0, 1} {
+				if s := p.slots[i]; s.Status != statusReady || s.toolVol != "" {
+					t.Fatalf("slot %d after reclaim: %+v toolVol=%q", i, s.SlotState, s.toolVol)
+				}
+			}
+			if p.slots[2].toolVol != busyVol || p.slots[3].toolVol != runnerVol {
+				t.Fatalf("busy slot tool caches changed: %q %q", p.slots[2].toolVol, p.slots[3].toolVol)
+			}
+			if p.chowned[idleVol] {
+				t.Fatal("removed tool cache volume still marked as prepared")
+			}
+		})
+	}
+}
+
+// If detaching an idle slot from its tool cache fails, the slot must not be
+// returned to the ready pool and the volume must not be removed.
+func TestReclaimDiskIdleToolCacheDetachFailure(t *testing.T) {
+	const vol = "pitlane-toolcache-acme"
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusReady, Owner: "acme"})
+	p.slots[0].toolVol = vol
+	p.sops = &fakeSlotOps{syncErr: errors.New("daemon down")}
+	f := newFake(p, 1*gib)
+	f.vols = []volInfo{{Name: vol, Size: 10 * gib, InUse: true}}
+	f.toolUsers = []toolCacheMountUser{{Volume: vol, Slot: 0, Daemon: true}}
+	p.reclaimDisk(context.Background(), 5*gib, f)
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "vol:") {
+			t.Fatalf("removed a tool cache whose mount could not be detached: %v", f.calls)
+		}
+	}
+	if s := p.slots[0]; s.Status != statusError || s.toolVol != vol {
+		t.Fatalf("slot after failed detach: %+v toolVol=%q", s.SlotState, s.toolVol)
+	}
+}
+
+// dockerDiskOps.toolCacheMountUsers reports which containers mount managed
+// tool cache volumes and which of them are slot daemons.
+func TestDockerDiskOpsToolCacheMountUsers(t *testing.T) {
+	p := newTestPool("owner")
+	newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /containers/json": reply([]map[string]any{
+			{"Id": "dind", "Labels": map[string]string{LabelManaged: "true", LabelRole: "dind", LabelSlot: "0"},
+				"Mounts": []map[string]any{{"Type": "volume", "Name": "pitlane-toolcache-acme", "Destination": runnerToolDir}}},
+			{"Id": "runner", "Labels": map[string]string{LabelManaged: "true", LabelRole: "runner", LabelSlot: "0"},
+				"Mounts": []map[string]any{{"Type": "volume", "Name": "pitlane-toolcache-acme", "Destination": runnerToolDir}}},
+			{"Id": "foreign", "Mounts": []map[string]any{{"Name": "pitlane-toolcache-foreign"}}},
+			{"Id": "no-slot", "Labels": map[string]string{LabelManaged: "true", LabelRole: "dind"},
+				"Mounts": []map[string]any{{"Name": "pitlane-toolcache-noslot"}}},
+			{"Id": "label-only", "Labels": map[string]string{LabelManaged: "true", LabelRole: "dind", LabelSlot: "2", LabelToolVol: "pitlane-toolcache-labeled"}},
+			{"Id": "unrelated", "Labels": map[string]string{LabelManaged: "true", LabelRole: "dind", LabelSlot: "1"},
+				"Mounts": []map[string]any{{"Name": "pitlane-cache-acme"}}},
+		}),
+	})
+	got, err := dockerDiskOps{p}.toolCacheMountUsers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []toolCacheMountUser{
+		{Volume: "pitlane-toolcache-acme", Slot: 0, Daemon: true},
+		{Volume: "pitlane-toolcache-acme", Slot: -1},
+		{Volume: "pitlane-toolcache-foreign", Slot: -1},
+		{Volume: "pitlane-toolcache-noslot", Slot: -1},
+		{Volume: "pitlane-toolcache-labeled", Slot: 2, Daemon: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("mount users %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("mount users[%d] = %+v, want %+v (all %+v)", i, got[i], want[i], got)
+		}
 	}
 }
