@@ -12,7 +12,7 @@ import (
 
 func TestDindSpec(t *testing.T) {
 	cfg := Config{DindImage: "dind:test", MemoryMB: 512, Mirror: true}
-	cc, hc, nc := dindSpec(cfg, 3)
+	cc, hc, nc := dindSpec(cfg, 3, "")
 	want := []string{"--host=tcp://127.0.0.1:2375", "--host=unix:///var/run/docker.sock", "--tls=false", "--max-concurrent-downloads=8", "--registry-mirror=http://pitlane-mirror:5000"}
 	if !slices.Equal(cc.Cmd, want) || !slices.Equal(cc.Entrypoint, []string{"dind", "dockerd"}) {
 		t.Fatalf("command line: %v %v", cc.Entrypoint, cc.Cmd)
@@ -26,7 +26,7 @@ func TestDindSpec(t *testing.T) {
 	if nc.EndpointsConfig["pitlane-slot-3"] == nil {
 		t.Fatalf("network: %+v", nc.EndpointsConfig)
 	}
-	cc, hc, _ = dindSpec(Config{DindImage: "dind:test"}, 0)
+	cc, hc, _ = dindSpec(Config{DindImage: "dind:test"}, 0, "")
 	if len(cc.Cmd) != 4 || hc.Memory != 0 {
 		t.Fatalf("no mirror, no limit: %v %d", cc.Cmd, hc.Memory)
 	}

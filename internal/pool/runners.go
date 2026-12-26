@@ -107,6 +107,56 @@ func runnerVolumes(scope string, spec RunnerSpec) (cacheVol, toolVol string) {
 	return cacheVol, strings.Replace(cacheVol, "pitlane-cache", "pitlane-toolcache", 1)
 }
 
+// toolVolForLease returns the tool cache volume mounted into a slot daemon
+// for lease l ("" when there is none).
+func toolVolForLease(cfg Config, l Lease) string {
+	if l.Strict {
+		if l.Runner == "" {
+			return ""
+		}
+		_, tools := strictVolumes(l.Runner)
+		return tools
+	}
+	return slotToolVolFor(cfg, l.Owner, "")
+}
+
+// slotToolVolFor returns the tool cache volume of a slot owned by owner. A
+// strict slot uses its runner's throwaway volume. Empty, unknown and strict
+// owners without a runner name have none.
+func slotToolVolFor(cfg Config, owner, runner string) string {
+	switch owner {
+	case "", UnknownOwner:
+		return ""
+	case StrictOwner:
+		if runner == "" {
+			return ""
+		}
+		_, tools := strictVolumes(runner)
+		return tools
+	}
+	_, tools := runnerVolumes(cfg.CacheScope, RunnerSpec{Owner: owner})
+	return tools
+}
+
+// slotToolVol returns the tool cache volume mounted into slot i's daemon.
+func (p *Pool) slotToolVol(i int) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s, ok := p.slots[i]; ok {
+		return s.toolVol
+	}
+	return ""
+}
+
+// setSlotToolVol records the tool cache volume mounted into slot i's daemon.
+func (p *Pool) setSlotToolVol(i int, vol string) {
+	p.mu.Lock()
+	if s, ok := p.slots[i]; ok {
+		s.toolVol = vol
+	}
+	p.mu.Unlock()
+}
+
 // runnerEnv is the environment of a runner container (without the actions
 // cache URL, see cacheEnv).
 func runnerEnv(cfg Config, spec RunnerSpec) []string {
@@ -277,6 +327,7 @@ func (p *Pool) RunnerContainers(ctx context.Context) ([]Orphan, error) {
 // or invalid is untrusted and its slot strict the same way: a slot with no
 // owner would otherwise look empty and go to any owner without a wipe.
 func (p *Pool) adoptContainer(id string, labels map[string]string, state string, created int64) Orphan {
+	cfg := p.Config()
 	slotIdx, err := strconv.Atoi(labels[LabelSlot])
 	if err != nil || slotIdx < 0 {
 		slotIdx = -1
@@ -295,10 +346,11 @@ func (p *Pool) adoptContainer(id string, labels map[string]string, state string,
 	owner := o.Lease().Owner
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	toolVol := slotToolVolFor(cfg, owner, o.Name)
 	if s, ok := p.slots[slotIdx]; ok {
-		s.Status, s.Owner, s.TargetID, s.Runner = statusBusy, owner, tid, o.Name
+		s.Status, s.Owner, s.TargetID, s.Runner, s.toolVol = statusBusy, owner, tid, o.Name, toolVol
 	} else {
-		p.slots[slotIdx] = &slot{SlotState: SlotState{Index: slotIdx, Status: statusBusy, Owner: owner, TargetID: tid, Runner: o.Name, Since: p.clock().Unix()}}
+		p.slots[slotIdx] = &slot{SlotState: SlotState{Index: slotIdx, Status: statusBusy, Owner: owner, TargetID: tid, Runner: o.Name, Since: p.clock().Unix()}, toolVol: toolVol}
 	}
 	return o
 }

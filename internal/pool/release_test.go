@@ -14,15 +14,18 @@ import (
 
 // fakeSlotOps records the scripts run in slots and returns a canned result.
 type fakeSlotOps struct {
-	mu      sync.Mutex
-	scripts []string
-	code    int
-	err     error
-	codes   map[string]int   // per-script exit code override
-	errs    map[string]error // per-script error override
-	wipes   int
-	wipeErr error
-	removed []string
+	mu       sync.Mutex
+	scripts  []string
+	code     int
+	err      error
+	codes    map[string]int   // per-script exit code override
+	errs     map[string]error // per-script error override
+	wipes    int
+	wipeErr  error
+	wipeVols []string
+	syncVols []string
+	syncErr  error
+	removed  []string
 	// externals and pnpm store
 	image       string
 	copies      int
@@ -63,15 +66,23 @@ func (f *fakeSlotOps) exec(_ context.Context, _, script string) (string, int, er
 
 func (f *fakeSlotOps) auditBinfmt(context.Context) {}
 
-func (f *fakeSlotOps) wipe(_ context.Context, slot int) error {
+func (f *fakeSlotOps) wipe(_ context.Context, slot int, toolVol string) error {
 	f.mu.Lock()
 	f.wipes++
+	f.wipeVols = append(f.wipeVols, toolVol)
 	err, hook := f.wipeErr, f.onWipe
 	f.mu.Unlock()
 	if hook != nil && err == nil {
 		hook(slot)
 	}
 	return err
+}
+
+func (f *fakeSlotOps) syncToolVol(_ context.Context, _ int, toolVol string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncVols = append(f.syncVols, toolVol)
+	return f.syncErr
 }
 
 func (f *fakeSlotOps) recreate(context.Context, int) error {

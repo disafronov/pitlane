@@ -21,7 +21,7 @@ import (
 
 func TestDindSpecRAMDisk(t *testing.T) {
 	cfg := Config{DindImage: "docker:dind", RAMDiskGB: 3, MemoryMB: 1024}
-	cc, hc, _ := dindSpec(cfg, 2)
+	cc, hc, _ := dindSpec(cfg, 2, "")
 	if cc.Labels[LabelRAMDisk] != "3" || cc.Labels[LabelSpec] != slotSpecVersion {
 		t.Fatalf("labels %v", cc.Labels)
 	}
@@ -40,7 +40,7 @@ func TestDindSpecRAMDisk(t *testing.T) {
 		t.Fatalf("memory limit %d: the RAM disk pages are charged to the slot", hc.Memory)
 	}
 	// Off: the definition of earlier versions, without the RAM disk label.
-	cc, hc, _ = dindSpec(Config{DindImage: "docker:dind"}, 2)
+	cc, hc, _ = dindSpec(Config{DindImage: "docker:dind"}, 2, "")
 	if _, ok := cc.Labels[LabelRAMDisk]; ok || cc.Entrypoint[0] != "dind" || hc.Mounts[0].Source != slotDocker(2) || hc.Memory != 0 {
 		t.Fatalf("disk slot: labels %v entrypoint %q mounts %v memory %d", cc.Labels, cc.Entrypoint, hc.Mounts, hc.Memory)
 	}
