@@ -68,18 +68,38 @@ func (p *Pool) DiskSpace() (total, free int64, err error) {
 }
 
 // EnsureFreeDisk frees disk space when less than the configured minimum is
-// available. It is called after each job's cleanup; concurrent calls return
-// immediately.
+// available. It is safe to call often: while a reclaim runs, another request
+// is remembered and a second pass follows, because jobs finishing meanwhile
+// may have consumed the space the first pass freed.
 func (p *Pool) EnsureFreeDisk(ctx context.Context) {
-	minGB := p.Config().MinFreeDiskGB
-	if minGB <= 0 {
+	p.ensureFreeDisk(ctx, dockerDiskOps{p})
+}
+
+// ensureFreeDisk runs reclaimDisk for minFree, serializing callers without
+// making them wait: a busy caller returns at once and marks a second pass.
+func (p *Pool) ensureFreeDisk(ctx context.Context, ops diskOps) {
+	p.pruneMu.Lock()
+	if p.pruneRun {
+		p.pruneAgain = true
+		p.pruneMu.Unlock()
 		return
 	}
-	if !p.pruneMu.TryLock() {
-		return
+	p.pruneRun = true
+	p.pruneMu.Unlock()
+	for {
+		if minGB := p.Config().MinFreeDiskGB; minGB > 0 {
+			p.reclaimDisk(ctx, int64(minGB)<<30, ops)
+		}
+		p.pruneMu.Lock()
+		again := p.pruneAgain
+		p.pruneAgain = false
+		if !again {
+			p.pruneRun = false
+			p.pruneMu.Unlock()
+			return
+		}
+		p.pruneMu.Unlock()
 	}
-	defer p.pruneMu.Unlock()
-	p.reclaimDisk(ctx, int64(minGB)<<30, dockerDiskOps{p})
 }
 
 // slotPrunes are the slot prunes reclaimDisk runs on every idle slot, in
@@ -166,7 +186,7 @@ func (r *reclaim) removeUnreachable(ctx context.Context) bool {
 func (r *reclaim) removeIfUnreachable(ctx context.Context, name string) bool {
 	r.p.volMu.Lock()
 	defer r.p.volMu.Unlock()
-	if !unreachableVolume(r.p.Config().CacheScope, name) {
+	if !r.p.unreachableVolume(name) {
 		return false
 	}
 	return r.removeVolume(ctx, name)
@@ -174,16 +194,56 @@ func (r *reclaim) removeIfUnreachable(ctx context.Context, name string) bool {
 
 // unreachableVolume reports whether a volume that no container references can
 // never be used again: a cache of the other cache scope, left behind when the
-// setting was changed, or the throwaway cache of a strict runner that is gone.
-func unreachableVolume(scope, name string) bool {
+// setting was changed, the throwaway cache of a strict runner that is gone, or
+// the volumes of a slot retired by lowering the slot count (its owner was
+// forgotten, so it would be wiped before any reuse).
+func (p *Pool) unreachableVolume(name string) bool {
 	if strings.HasPrefix(name, strictVolumePrefix) {
 		return true
 	}
-	if scope == scopeShared {
-		return perOwnerVolume(name)
+	if p.Config().CacheScope == scopeShared {
+		if perOwnerVolume(name) {
+			return true
+		}
+	} else {
+		shared, tools := runnerVolumes(scopeShared, RunnerSpec{})
+		if name == shared || name == tools || name == pnpmStoreVolume(scopeShared, "") {
+			return true
+		}
 	}
-	shared, tools := runnerVolumes(scopeShared, RunnerSpec{})
-	return name == shared || name == tools || name == pnpmStoreVolume(scopeShared, "")
+	idx, ok := slotVolumeIndex(name)
+	if !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg.Slots <= 0 {
+		return false
+	}
+	_, live := p.slots[idx]
+	return !live && idx >= p.cfg.Slots
+}
+
+// slotVolumeIndex returns the slot index of a slot volume
+// (pitlane-slot-<n>-docker, -work, -externals, -ram or -pnpm).
+func slotVolumeIndex(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "pitlane-slot-")
+	if !ok {
+		return 0, false
+	}
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(rest[:dash])
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	switch rest[dash+1:] {
+	case "docker", "work", "externals", "ram", "pnpm":
+		return idx, true
+	}
+	return 0, false
 }
 
 // removeVolume removes a cache volume and reports whether it is gone. Callers

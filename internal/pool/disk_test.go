@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -454,14 +455,107 @@ func TestEnsureFreeDisk(t *testing.T) {
 	p.env.statfs = func(string) (int64, int64, error) { return 100 * gib, 50 * gib, nil }
 	p.EnsureFreeDisk(context.Background()) // enough space: nothing to do, Docker never asked
 
-	// A reclaim already running makes the call return at once.
+	// A reclaim already running makes the call return at once, but remembers
+	// that another pass is needed.
 	p.env.statfs = func(string) (int64, int64, error) {
 		t.Error("statfs called while another reclaim runs")
 		return 0, 0, nil
 	}
 	p.pruneMu.Lock()
-	p.EnsureFreeDisk(context.Background())
+	p.pruneRun = true
 	p.pruneMu.Unlock()
+	p.EnsureFreeDisk(context.Background())
+	p.pruneMu.Lock()
+	again, running := p.pruneAgain, p.pruneRun
+	p.pruneRun, p.pruneAgain = false, false
+	p.pruneMu.Unlock()
+	if !again || !running {
+		t.Fatalf("a check requested during a reclaim must be remembered: again=%v running=%v", again, running)
+	}
+}
+
+// reentrantDisk calls again during the first freeBytes of a reclaim, as a
+// concurrent caller would while the pass runs.
+type reentrantDisk struct {
+	*fakeDisk
+	mu    sync.Mutex
+	calls int
+	once  sync.Once
+	again func()
+}
+
+func (r *reentrantDisk) freeBytes() (int64, error) {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	r.once.Do(r.again)
+	return r.fakeDisk.freeBytes()
+}
+
+// A request arriving while a reclaim runs is honored by a second pass after
+// the first one, even if the first freed enough at the time.
+func TestEnsureFreeDiskRerunsWhenRequestedDuringReclaim(t *testing.T) {
+	p := newTestPool("owner", SlotState{Index: 0, Status: "ready"})
+	p.cfg.MinFreeDiskGB = 20
+	f := newFake(p, 1*gib)
+	f.freed["0/buildx"] = 30 * gib
+	r := &reentrantDisk{fakeDisk: f}
+	r.again = func() { p.ensureFreeDisk(context.Background(), r) }
+	p.ensureFreeDisk(context.Background(), r)
+	// Three reads: the first pass start, its measurement after pruning, and
+	// the second pass it was asked to run. Without the second pass: two.
+	if got := r.calls; got != 3 {
+		t.Fatalf("freeBytes calls: %d, want 3 (two reclaim passes)", got)
+	}
+	p.pruneMu.Lock()
+	defer p.pruneMu.Unlock()
+	if p.pruneRun || p.pruneAgain {
+		t.Fatalf("prune state left dirty: run=%v again=%v", p.pruneRun, p.pruneAgain)
+	}
+}
+
+// Volumes of a slot retired by lowering the slot count are unreachable once
+// their owner was forgotten, so low-disk reclaim removes them. Volumes of
+// configured or live slots (even above the count) are never touched.
+func TestReclaimDiskRemovesRetiredSlotVolumesOnly(t *testing.T) {
+	p := newTestPool("owner",
+		SlotState{Index: 0, Status: "ready", Owner: "acme", TargetID: 1},
+		SlotState{Index: 2, Status: "busy", Owner: "acme", TargetID: 1},
+	)
+	p.cfg.Slots = 2
+	f := newFake(p, 1*gib)
+	for _, n := range []string{"pitlane-slot-3-docker", "pitlane-slot-3-work", "pitlane-slot-4-ram"} {
+		f.freed[n] = 7 * gib // the third retired volume reaches the minimum
+	}
+	f.vols = []volInfo{
+		{Name: "pitlane-slot-0-docker"},  // configured slot
+		{Name: "pitlane-slot-1-docker"},  // configured, not live in this test
+		{Name: "pitlane-slot-2-docker"},  // live above the count (retiring)
+		{Name: "pitlane-slot-3-docker"},  // retired beyond the count
+		{Name: "pitlane-slot-3-work"},    // retired beyond the count
+		{Name: "pitlane-slot-4-ram"},     // retired beyond the count
+		{Name: "pitlane-slot-3-unknown"}, // not a slot volume
+		{Name: "pitlane-slot-20-externals", InUse: true},
+		{Name: "pitlane-slot-bad-docker"}, // not a number
+		{Name: "pitlane-cache-acme"},      // owner cache: still reachable
+	}
+	ctx := context.Background()
+	p.reclaimDisk(ctx, 20*gib, f)
+	removed := map[string]bool{}
+	for _, c := range f.calls {
+		if name, ok := strings.CutPrefix(c, "vol:"); ok {
+			removed[name] = true
+		}
+	}
+	for _, want := range []string{"pitlane-slot-3-docker", "pitlane-slot-3-work", "pitlane-slot-4-ram"} {
+		if !removed[want] {
+			t.Errorf("retired slot volume %s was not reclaimed: %v", want, f.calls)
+		}
+		delete(removed, want)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("removed volumes that are live or reachable: %v", removed)
+	}
 }
 
 func TestDockerDiskOps(t *testing.T) {
