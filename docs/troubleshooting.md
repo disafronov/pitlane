@@ -6,6 +6,7 @@
 - All slots busy? The dashboard shows jobs waiting for a slot. Raise **Parallel jobs**.
 - `waiting for memory`: a slot is free but the job's predicted memory does not fit next to the running jobs (see [Scheduling](how-it-works.md#scheduling)). It starts when one of them finishes. Add RAM, lower the **Memory reserve**, or turn memory admission off if the predictions are too high (the dashboard shows each slot's prediction next to its real use).
 - `waiting for a strict slot`: a strict job (public repository) waits for a slot reserved for strict jobs, an empty one, or a warm slot whose owner keeps another one, instead of wiping an owner's last warm cache. Raise **Reserved slots for strict jobs**, or set it to 0 to let strict jobs take any slot.
+- `waiting for disk space`: the filesystem this job would write to is below **Minimum free disk space** (or has no free inodes), or its slot's RAM disk is full. See [Disk space](how-it-works.md#disk-space).
 
 **Jobs show no CPU or memory usage.**
 Pitlane reads usage from cgroup v2, so some hosts have no data. Check with

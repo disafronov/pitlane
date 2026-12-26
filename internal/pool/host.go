@@ -18,7 +18,7 @@ type hostEnv struct {
 
 	hostname   func() (string, error)
 	executable func() (string, error)
-	statfs     func(path string) (total, free int64, err error)
+	statfs     func(path string) (DiskStats, error)
 }
 
 var realHost = &hostEnv{
@@ -47,11 +47,17 @@ func (h *hostEnv) inDocker() bool {
 	return err == nil
 }
 
-// statfs returns the total and available bytes of the filesystem of path.
-func statfs(path string) (total, free int64, err error) {
+// statfs returns the capacity of the filesystem of path in bytes and inodes.
+func statfs(path string) (DiskStats, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, 0, err
+		return DiskStats{}, err
 	}
-	return int64(st.Blocks) * st.Bsize, int64(st.Bavail) * st.Bsize, nil //nolint:gosec // G115: block counts of a real filesystem fit in int64
+	//nolint:gosec // G115: filesystem counters of a real filesystem fit in int64
+	return DiskStats{
+		TotalBytes:  int64(st.Blocks) * int64(st.Bsize),
+		FreeBytes:   int64(st.Bavail) * int64(st.Bsize),
+		TotalInodes: int64(st.Files),
+		FreeInodes:  int64(st.Ffree),
+	}, nil
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -18,10 +19,16 @@ const (
 
 // snapshot is the state the dashboard shows.
 func (s *Server) snapshot() map[string]any {
+	host := readHost(s.cfg.DataDir, &s.cpu)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if st, err := s.pool.DiskStats(ctx); err == nil {
+		host.DiskTotal, host.DiskFree = st.TotalBytes, st.FreeBytes
+	}
+	cancel()
 	return map[string]any{
 		"targets": s.mgr.Snapshot(),
 		"slots":   s.pool.Slots(),
-		"host":    readHost(s.cfg.DataDir, &s.cpu),
+		"host":    host,
 		"memory":  s.pool.Memory(),
 		"time":    time.Now().Unix(),
 	}

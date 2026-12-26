@@ -28,7 +28,7 @@ func (r *reclaim) removeOldRunnerImages(ctx context.Context) bool {
 		return true
 	}
 	for _, ref := range refs {
-		before := r.free
+		before := r.space.FreeBytes
 		if err := r.ops.removeImage(ctx, ref); err != nil {
 			r.p.log.Warn("remove runner image", "image", ref, "error", err)
 			continue

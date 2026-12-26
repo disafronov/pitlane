@@ -176,6 +176,12 @@ func TestRecordWait(t *testing.T) {
 	if n, why, _ := state(); n != 0 || why != "" {
 		t.Fatalf("nothing missing: waiting %d for %q", n, why)
 	}
+
+	// Disk pressure is exposed like the other wait reasons.
+	h.t.recordWait(3, 0, pool.WaitDisk)
+	if n, why, _ := state(); n != 3 || why != pool.WaitDisk {
+		t.Fatalf("disk wait: waiting %d for %q", n, why)
+	}
 }
 
 // --- launching runners ---

@@ -16,7 +16,8 @@ type Config struct {
 	StateFile   string // where slot ownership is persisted (outside any slot's reach)
 	NoQEMU      bool   // disable multi-arch emulation (binfmt_misc + QEMU)
 	// Minimum free disk space (GB) on Docker's filesystem: below it, idle
-	// caches are pruned after each job (0 = never prune).
+	// caches are pruned and new disk-backed jobs wait (0 disables pruning
+	// and disk-space admission for disk-backed slots).
 	MinFreeDiskGB int
 	// ActionsCache serves actions/cache from the Pitlane host (internal/cache)
 	// for non-strict jobs; ActionsCacheGB bounds what it stores, and

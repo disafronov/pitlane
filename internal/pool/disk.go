@@ -3,8 +3,6 @@ package pool
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +30,7 @@ type volInfo struct {
 // diskOps is what disk reclaiming needs from Docker and the host. Tests use a
 // fake implementation.
 type diskOps interface {
-	freeBytes() (int64, error)
+	freeSpace(ctx context.Context) (DiskStats, error)
 	execSlot(ctx context.Context, slot int, script string) error
 	volumes(ctx context.Context) ([]volInfo, error)
 	// unusedVolumes names the managed volumes no container references. Unlike
@@ -45,26 +43,7 @@ type diskOps interface {
 	removeImage(ctx context.Context, ref string) error
 	// onDisk reports whether dir is on the watched filesystem (evicting
 	// files elsewhere would free nothing there).
-	onDisk(dir string) bool
-}
-
-// DiskPath returns the filesystem whose free space Pitlane watches: Docker's
-// data directory when visible, else Pitlane's own data directory.
-func (p *Pool) DiskPath() string {
-	if root := p.host().dockerRoot; root != "" {
-		if _, err := os.Stat(root); err == nil {
-			return root
-		}
-	}
-	if f := p.Config().StateFile; f != "" {
-		return filepath.Dir(f)
-	}
-	return "."
-}
-
-// DiskSpace returns the total and available bytes of DiskPath.
-func (p *Pool) DiskSpace() (total, free int64, err error) {
-	return p.host().statfs(p.DiskPath())
+	onDisk(ctx context.Context, dir string) bool
 }
 
 // EnsureFreeDisk frees disk space when less than the configured minimum is
@@ -120,12 +99,12 @@ var slotPrunes = []struct{ what, script string }{
 // Busy slots are never touched: an idle slot is marked "cleaning" while it is
 // pruned so it cannot be handed out meanwhile. It returns the bytes freed.
 func (p *Pool) reclaimDisk(ctx context.Context, minFree int64, ops diskOps) int64 {
-	free, err := ops.freeBytes()
-	if err != nil || free >= minFree {
+	space, err := ops.freeSpace(ctx)
+	if err != nil || !space.low(minFree) {
 		return 0
 	}
-	p.log.Warn("low disk space, pruning caches", "freeGB", gb(free), "minGB", gb(minFree))
-	r := &reclaim{p: p, ops: ops, minFree: minFree, start: free, free: free}
+	p.log.Warn("low disk space, pruning caches", "freeGB", gb(space.FreeBytes), "minGB", gb(minFree))
+	r := &reclaim{p: p, ops: ops, ctx: ctx, minFree: minFree, start: space.FreeBytes, space: space}
 	if r.removeOldRunnerImages(ctx) && r.removeUnreachable(ctx) && r.pruneIdleSlots(ctx) && r.evictActionsCache() {
 		r.removeCacheVolumes(ctx)
 	}
@@ -133,33 +112,39 @@ func (p *Pool) reclaimDisk(ctx context.Context, minFree int64, ops diskOps) int6
 }
 
 // reclaim is one run of reclaimDisk. Each step returns whether to go on:
-// false once enough space is free, or when free space became unknown.
+// false once enough space (bytes and inodes) is free, or when it became
+// unknown.
 type reclaim struct {
 	p       *Pool
 	ops     diskOps
+	ctx     context.Context
 	minFree int64
 	start   int64 // free bytes when the run started
-	free    int64 // free bytes after the last step
+	space   DiskStats
 }
 
-// measure refreshes free after what was pruned (free was before then).
+// below reports whether the filesystem still needs reclaiming.
+func (r *reclaim) below() bool { return r.space.low(r.minFree) }
+
+// measure refreshes free space after what was pruned (before was the free
+// byte count then).
 func (r *reclaim) measure(what string, before int64) bool {
-	f, err := r.ops.freeBytes()
+	s, err := r.ops.freeSpace(r.ctx)
 	if err != nil {
 		r.p.log.Error("disk space unknown, pruning stopped", "error", err)
 		return false
 	}
-	r.free = f
-	r.p.log.Info("pruned", "what", what, "freedMB", (f-before)>>20, "freeGB", gb(f))
-	return f < r.minFree
+	r.space = s
+	r.p.log.Info("pruned", "what", what, "freedMB", (s.FreeBytes-before)>>20, "freeGB", gb(s.FreeBytes))
+	return r.below()
 }
 
 // done ends the run and returns the bytes freed.
 func (r *reclaim) done() int64 {
-	if r.free < r.minFree {
-		r.p.log.Warn("disk space still low after pruning every idle cache", "freeGB", gb(r.free), "minGB", gb(r.minFree))
+	if r.below() {
+		r.p.log.Warn("disk space still low after pruning every idle cache", "freeGB", gb(r.space.FreeBytes), "minGB", gb(r.minFree))
 	}
-	return r.free - r.start
+	return r.space.FreeBytes - r.start
 }
 
 // removeUnreachable removes the cache volumes no job can use any more. They
@@ -172,7 +157,7 @@ func (r *reclaim) removeUnreachable(ctx context.Context) bool {
 		return true
 	}
 	for _, name := range names {
-		before := r.free
+		before := r.space.FreeBytes
 		if removed := r.removeIfUnreachable(ctx, name); removed && !r.measure("unreachable cache volume "+name, before) {
 			return false
 		}
@@ -266,7 +251,7 @@ func (r *reclaim) pruneIdleSlots(ctx context.Context) bool {
 			if !r.p.claimIdle(i) {
 				continue
 			}
-			before := r.free
+			before := r.space.FreeBytes
 			err := r.ops.execSlot(ctx, i, st.script)
 			r.p.unclaim(ctx, i)
 			if err != nil {
@@ -285,11 +270,11 @@ func (r *reclaim) pruneIdleSlots(ctx context.Context) bool {
 // another filesystem would free nothing here.
 func (r *reclaim) evictActionsCache() bool {
 	b, _ := r.p.cacheBroker()
-	if b == nil || !r.ops.onDisk(b.Dir()) {
+	if b == nil || !r.ops.onDisk(r.ctx, b.Dir()) {
 		return true
 	}
-	before := r.free
-	if b.Evict(r.minFree-r.free) > 0 {
+	before := r.space.FreeBytes
+	if b.Evict(r.minFree-r.space.FreeBytes) > 0 {
 		return r.measure("actions cache entries", before)
 	}
 	return true
@@ -310,7 +295,7 @@ func (r *reclaim) removeCacheVolumes(ctx context.Context) {
 		return
 	}
 	for _, v := range prunableVolumes(vols) {
-		before := r.free
+		before := r.space.FreeBytes
 		if !r.removeVolume(ctx, v.Name) {
 			continue
 		}
@@ -393,9 +378,8 @@ func gb(b int64) float64 { return float64(b*10>>30) / 10 }
 // dockerDiskOps is the real diskOps.
 type dockerDiskOps struct{ p *Pool }
 
-func (d dockerDiskOps) freeBytes() (int64, error) {
-	_, free, err := d.p.DiskSpace()
-	return free, err
+func (d dockerDiskOps) freeSpace(ctx context.Context) (DiskStats, error) {
+	return d.p.DiskStats(ctx)
 }
 
 func (d dockerDiskOps) execSlot(ctx context.Context, slot int, script string) error {
@@ -470,9 +454,13 @@ func (d dockerDiskOps) mountedVolumes(ctx context.Context) (map[string]bool, err
 	return used, nil
 }
 
-func (d dockerDiskOps) onDisk(dir string) bool {
+func (d dockerDiskOps) onDisk(ctx context.Context, dir string) bool {
+	path, err := d.p.DiskPath(ctx)
+	if err != nil {
+		return false
+	}
 	var a, b syscall.Stat_t
-	return syscall.Stat(dir, &a) == nil && syscall.Stat(d.p.DiskPath(), &b) == nil && a.Dev == b.Dev
+	return syscall.Stat(dir, &a) == nil && syscall.Stat(path, &b) == nil && a.Dev == b.Dev
 }
 
 func (d dockerDiskOps) removeVolume(ctx context.Context, name string) error {

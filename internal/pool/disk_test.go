@@ -13,19 +13,24 @@ import (
 
 // fakeDisk simulates the disk: every prune action frees a known amount.
 type fakeDisk struct {
-	free    int64
-	freed   map[string]int64 // "slot/what" or volume name -> bytes freed
-	vols    []volInfo
-	images  []string // old runner images
-	calls   []string
-	freeErr error
-	otherFS bool // actions cache on another filesystem
-	p       *Pool
+	free        int64
+	total       int64
+	inodesTotal int64
+	inodesFree  int64
+	freed       map[string]int64 // "slot/what" or volume name -> bytes freed
+	vols        []volInfo
+	images      []string // old runner images
+	calls       []string
+	freeErr     error
+	otherFS     bool // actions cache on another filesystem
+	p           *Pool
 	// observed slot states while a slot is being pruned
 	statusDuring map[int]string
 }
 
-func (f *fakeDisk) freeBytes() (int64, error) { return f.free, f.freeErr }
+func (f *fakeDisk) freeSpace(context.Context) (DiskStats, error) {
+	return DiskStats{TotalBytes: f.total, FreeBytes: f.free, TotalInodes: f.inodesTotal, FreeInodes: f.inodesFree}, f.freeErr
+}
 
 func (f *fakeDisk) execSlot(_ context.Context, slot int, script string) error {
 	what := "image"
@@ -44,7 +49,7 @@ func (f *fakeDisk) execSlot(_ context.Context, slot int, script string) error {
 	return nil
 }
 
-func (f *fakeDisk) onDisk(string) bool { return !f.otherFS }
+func (f *fakeDisk) onDisk(context.Context, string) bool { return !f.otherFS }
 
 func (f *fakeDisk) volumes(context.Context) ([]volInfo, error) { return f.vols, nil }
 
@@ -434,32 +439,32 @@ func TestReclaimDiskStopsWhenSpaceBecomesUnknown(t *testing.T) {
 	}
 }
 
-// flakyFree answers the first freeBytes, then fails.
+// flakyFree answers the first freeSpace call, then fails.
 type flakyFree struct {
 	*fakeDisk
 	asked int
 }
 
-func (f *flakyFree) freeBytes() (int64, error) {
+func (f *flakyFree) freeSpace(ctx context.Context) (DiskStats, error) {
 	f.asked++
 	if f.asked > 1 {
-		return 0, errors.New("statfs failed")
+		return DiskStats{}, errors.New("statfs failed")
 	}
-	return f.free, nil
+	return f.fakeDisk.freeSpace(ctx)
 }
 
 func TestEnsureFreeDisk(t *testing.T) {
 	p := newTestPool("owner")
 	p.env = testHost(t)
 	p.cfg.MinFreeDiskGB = 20
-	p.env.statfs = func(string) (int64, int64, error) { return 100 * gib, 50 * gib, nil }
+	p.env.statfs = func(string) (DiskStats, error) { return DiskStats{TotalBytes: 100 * gib, FreeBytes: 50 * gib}, nil }
 	p.EnsureFreeDisk(context.Background()) // enough space: nothing to do, Docker never asked
 
 	// A reclaim already running makes the call return at once, but remembers
 	// that another pass is needed.
-	p.env.statfs = func(string) (int64, int64, error) {
+	p.env.statfs = func(string) (DiskStats, error) {
 		t.Error("statfs called while another reclaim runs")
-		return 0, 0, nil
+		return DiskStats{}, nil
 	}
 	p.pruneMu.Lock()
 	p.pruneRun = true
@@ -484,12 +489,12 @@ type reentrantDisk struct {
 	again func()
 }
 
-func (r *reentrantDisk) freeBytes() (int64, error) {
+func (r *reentrantDisk) freeSpace(ctx context.Context) (DiskStats, error) {
 	r.mu.Lock()
 	r.calls++
 	r.mu.Unlock()
 	r.once.Do(r.again)
-	return r.fakeDisk.freeBytes()
+	return r.fakeDisk.freeSpace(ctx)
 }
 
 // A request arriving while a reclaim runs is honored by a second pass after
@@ -561,13 +566,13 @@ func TestReclaimDiskRemovesRetiredSlotVolumesOnly(t *testing.T) {
 func TestDockerDiskOps(t *testing.T) {
 	p := newTestPool("owner")
 	p.env = testHost(t)
-	p.env.statfs = func(string) (int64, int64, error) { return 100, 40, nil }
+	p.env.statfs = func(string) (DiskStats, error) { return DiskStats{TotalBytes: 100, FreeBytes: 40}, nil }
 	d := dockerDiskOps{p}
-	if free, err := d.freeBytes(); err != nil || free != 40 {
-		t.Fatalf("freeBytes: %d %v", free, err)
+	if got, err := d.freeSpace(context.Background()); err != nil || got.FreeBytes != 40 {
+		t.Fatalf("freeSpace: %+v %v", got, err)
 	}
-	p.env.statfs = func(string) (int64, int64, error) { return 0, 0, errors.New("boom") }
-	if _, err := d.freeBytes(); err == nil {
+	p.env.statfs = func(string) (DiskStats, error) { return DiskStats{}, errors.New("boom") }
+	if _, err := d.freeSpace(context.Background()); err == nil {
 		t.Fatal("a statfs failure must be reported")
 	}
 
@@ -632,10 +637,10 @@ func TestDockerDiskOpsOnDisk(t *testing.T) {
 	dir := t.TempDir()
 	p.cfg.StateFile = filepath.Join(dir, "slots.json")
 	d := dockerDiskOps{p}
-	if !d.onDisk(dir) {
+	if !d.onDisk(context.Background(), dir) {
 		t.Fatal("a directory next to the state file is on the watched filesystem")
 	}
-	if d.onDisk(filepath.Join(dir, "missing")) {
+	if d.onDisk(context.Background(), filepath.Join(dir, "missing")) {
 		t.Fatal("a directory that cannot be statted is not known to be on the disk")
 	}
 }
@@ -643,13 +648,13 @@ func TestDockerDiskOpsOnDisk(t *testing.T) {
 func TestDiskPathFallbacks(t *testing.T) {
 	p := newTestPool("owner")
 	p.env = testHost(t)
-	if got := p.DiskPath(); got != "." {
-		t.Fatalf("no Docker directory and no state file: %q", got)
+	if got, err := p.DiskPath(context.Background()); err != nil || got != "." {
+		t.Fatalf("no Docker directory and no state file: %q %v", got, err)
 	}
 	p.env.dockerRoot = ""
 	p.cfg.StateFile = "/data/slots.json"
-	if got := p.DiskPath(); got != "/data" {
-		t.Fatalf("got %q", got)
+	if got, err := p.DiskPath(context.Background()); err != nil || got != "/data" {
+		t.Fatalf("got %q %v", got, err)
 	}
 }
 

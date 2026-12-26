@@ -120,16 +120,46 @@ the budget.
   adopted runners reserve their repository's prediction.
 
 Waiting jobs show their reason on the dashboard and the Jobs page (`waiting for
-memory`, `waiting for a slot`, `waiting for a strict slot`) and in
-`pitlane_jobs_waiting{reason}`. Each busy slot on the dashboard shows its
-job's current use against its prediction; `pitlane_memory_budget_bytes` and
-the other memory metrics give the totals.
+memory`, `waiting for a slot`, `waiting for a strict slot`, `waiting for disk
+space`) and in `pitlane_jobs_waiting{reason}`. Each busy slot on the dashboard
+shows its job's current use against its prediction;
+`pitlane_memory_budget_bytes` and the other memory metrics give the totals.
 
 To free memory at once, an operator can stop a running job from its slot on
 the dashboard (**Stop**), or every running job (**Stop all jobs**). The runner
 is stopped as for the job limit: SIGTERM, so the job is reported as failed on
 GitHub at once, then SIGKILL after 30 s. Its slot is then cleaned, which
 removes the job's containers. Each stop is written to the audit log.
+
+### Disk space
+
+Disk-backed slots write to the host filesystem holding Docker's data
+(`DockerRootDir` from `docker info`). RAM-disk slots write images, build cache
+and workspaces to their own per-slot tmpfs, while the pnpm store and runner
+images stay on the host filesystem. These are independent stores.
+
+Before starting a new runner, Pitlane checks the store its slot would use:
+
+- **Disk-backed slots** wait for disk space (`waiting for disk space`) while
+  that host filesystem is below **Minimum free disk space** or has no free
+  inodes. When it is measurable, Pitlane resolves it through `DockerRootDir`:
+  directly when visible, or through a mount of the same host filesystem in
+  Pitlane's container. If the path cannot be determined, telemetry is unknown
+  rather than guessed from an unrelated directory; unknown telemetry does not
+  block jobs.
+- **RAM-disk slots** measure their own tmpfs inside the slot daemon and wait
+  when it is full (95 % used, or no free space or inodes, the same threshold
+  used after a job). One full RAM slot does not block another healthy RAM slot,
+  and a low host disk does not block a healthy RAM slot either. A full RAM
+  slot does not block a healthy disk-backed slot.
+
+Running jobs are never stopped by disk pressure, and no capacity or threshold
+is changed automatically. Disk maintenance reclaims idle caches (see
+**Minimum free disk space** in [Configuration](configuration.md)), and waiting
+jobs start automatically on a later reconcile once their store has room again.
+Bytes and inodes are both checked. The host filesystem's bytes and inodes are
+exposed in `/metrics` and on the dashboard; the RAM disk figures are only used
+for admission (the slot's post-job cleanup reports its use).
 
 ### Slots reserved for strict jobs
 

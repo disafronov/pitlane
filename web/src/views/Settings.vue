@@ -191,7 +191,7 @@ async function save(clearMetricsToken = false) {
       <label>
         Minimum free disk space (GB)
         <input v-model.number="s.minFreeDiskGb" type="number" min="0" />
-        <small>Checked after each job. Below it, Pitlane prunes the build caches, then the images of idle slots, then the least recently used actions cache entries, then the largest unused per-owner cache volumes. Busy slots are never touched. 0 means never prune.</small>
+        <small>Checked at start, after each job and every 30 seconds on the filesystem holding Docker's data. Below it (or with no free inodes), Pitlane prunes the build caches, then the images of idle slots, then the least recently used actions cache entries, then the largest unused per-owner cache volumes, and new runners wait for disk space instead of starting. Busy slots are never touched. RAM-disk slots check their own tmpfs. 0 disables host pruning and disk-space admission; RAM-disk fullness is still checked.</small>
       </label>
     </section>
 

@@ -29,6 +29,8 @@ type fakePool struct {
 	pingErr     error
 	diskTotal   int64
 	diskFree    int64
+	diskInodes  int64
+	diskInFree  int64
 	diskErr     error
 	logText     string
 	logErr      error
@@ -95,8 +97,8 @@ func (f *fakePool) SlotWipes() map[string]int64 { return f.wipes }
 
 func (f *fakePool) Ping(context.Context) error { return f.pingErr }
 
-func (f *fakePool) DiskSpace() (total, free int64, err error) {
-	return f.diskTotal, f.diskFree, f.diskErr
+func (f *fakePool) DiskStats(context.Context) (pool.DiskStats, error) {
+	return pool.DiskStats{TotalBytes: f.diskTotal, FreeBytes: f.diskFree, TotalInodes: f.diskInodes, FreeInodes: f.diskInFree}, f.diskErr
 }
 
 func (f *fakePool) Logs(_ context.Context, _ string, follow bool, w io.Writer) error {

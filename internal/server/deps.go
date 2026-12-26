@@ -19,7 +19,7 @@ type runnerPool interface {
 	Slots() []pool.SlotState
 	SlotWipes() map[string]int64
 	Ping(ctx context.Context) error
-	DiskSpace() (total, free int64, err error)
+	DiskStats(ctx context.Context) (pool.DiskStats, error)
 	// Logs copies the logs of a runner container to w.
 	Logs(ctx context.Context, id string, follow bool, w io.Writer) error
 	// TailJobOutput streams the step output of the job a runner container runs.

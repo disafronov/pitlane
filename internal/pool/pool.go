@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
 )
 
@@ -137,12 +138,16 @@ type Pool struct {
 	cache           CacheBroker      // guarded by mu: actions cache server, nil when not serving
 	cachePort       int              // guarded by mu
 
-	pruneMu       sync.Mutex   // guards pruneRun and pruneAgain
-	pruneRun      bool         // guarded by pruneMu: a disk reclaim is running
-	pruneAgain    bool         // guarded by pruneMu: another check was requested while running
-	volMu         sync.RWMutex // cache volume removal (write) vs runner creation (read)
-	cacheLimitsMu sync.Mutex   // serializes applyCacheLimits
-	fwdMu         sync.Mutex   // cache forwarder creation
+	pruneMu         sync.Mutex             // guards pruneRun and pruneAgain
+	pruneRun        bool                   // guarded by pruneMu: a disk reclaim is running
+	pruneAgain      bool                   // guarded by pruneMu: another check was requested while running
+	diskMu          sync.Mutex             // guards dockerRoot and the self container mounts
+	dockerRoot      string                 // DockerRootDir reported by Docker, "" until known
+	selfMountsList  []container.MountPoint // mounts of Pitlane's own container
+	selfMountsKnown bool                   // selfMountsList was read
+	volMu           sync.RWMutex           // cache volume removal (write) vs runner creation (read)
+	cacheLimitsMu   sync.Mutex             // serializes applyCacheLimits
+	fwdMu           sync.Mutex             // cache forwarder creation
 
 	stores storeSync // slot pnpm stores merged with their owner's canonical store
 
