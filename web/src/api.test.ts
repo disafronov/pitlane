@@ -220,6 +220,8 @@ describe('jobWait', () => {
     expect(jobWait({ targetId: 7, startedAt: 0, finishedAt: 0 })).toBe('memory')
     expect(jobWait({ targetId: 7, startedAt: 10, finishedAt: 0 })).toBe('')
     expect(jobWait({ targetId: 8, startedAt: 0, finishedAt: 0 })).toBe('')
+    live.snap = { targets: [{ ...target, waiting: 1, waitReason: 'disk' }], slots: [], time: 0 } as never
+    expect(jobWait({ targetId: 7, startedAt: 0, finishedAt: 0 })).toBe('disk')
   })
   it('defaults to a slot and says nothing when the target does not wait', () => {
     live.snap = { targets: [{ ...target, waiting: 1 }], slots: [], time: 0 } as never

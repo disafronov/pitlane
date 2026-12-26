@@ -146,29 +146,36 @@ func sacrifice(s *slot, keeps int) (tier int, lastUsed int64) {
 // a reserved slot frees up when its strict job ends.
 //
 // Strict jobs also wait (WaitStrictSlot) rather than wipe a warm slot while
-// a slot is being rebuilt after a strict job, for at most strictWait. It
-// returns the reason when no slot can be handed out. Callers hold p.mu.
-func (p *Pool) chooseLocked(r Request) (choice, string) {
+// a slot is being rebuilt after a strict job, for at most strictWait. A slot
+// whose storage is blocked by disk pressure is skipped; when no other slot
+// can serve the job, it waits for disk space (WaitDisk). It returns the reason
+// when no slot can be handed out. Callers hold p.mu.
+func (p *Pool) chooseLocked(r Request, blocked func(*slot) bool) (choice, string) {
 	reserved := p.reservedLocked()
 	var c candidates
 	for _, s := range p.slots {
 		if s.Status != statusReady || s.retire || s.dirty {
 			continue
 		}
-		p.considerLocked(&c, s, r, reserved[s.Index], len(reserved) > 0)
+		p.considerLocked(&c, s, r, reserved[s.Index], len(reserved) > 0, blocked)
+	}
+	if c.clean != nil {
+		return choice{s: c.clean}, ""
+	}
+	if c.dirty != nil {
+		if r.Strict && !worthless(c.dirty.Owner) && p.strictWaitLocked() {
+			return choice{}, WaitStrictSlot
+		}
+		return choice{s: c.dirty, wipe: true, keeps: c.keeps}, ""
 	}
 	switch {
-	case c.clean != nil:
-		return choice{s: c.clean}, ""
-	case c.dirty == nil && c.skipped:
+	case c.storageBlocked:
+		return choice{}, WaitDisk
+	case c.skipped:
 		return choice{}, WaitStrictSlot
-	case c.dirty == nil:
+	default:
 		return choice{}, WaitSlot
 	}
-	if r.Strict && !worthless(c.dirty.Owner) && p.strictWaitLocked() {
-		return choice{}, WaitStrictSlot
-	}
-	return choice{s: c.dirty, wipe: true, keeps: c.keeps}, ""
 }
 
 // candidates are the best free slots chooseLocked has seen so far.
@@ -181,17 +188,22 @@ type candidates struct {
 	used  int64 // its LastUsed
 	keeps int   // other warm slots its owner keeps
 
-	skipped bool // a free slot a strict job may not wipe
+	skipped        bool // a free slot a strict job may not wipe
+	storageBlocked bool // a free slot skipped because its storage cannot take the job
 }
 
 // considerLocked ranks free slot s for r. reserved tells whether s is
-// reserved for strict jobs, anyReserved whether any slot is. Callers hold
-// p.mu.
-func (p *Pool) considerLocked(c *candidates, s *slot, r Request, reserved, anyReserved bool) {
+// reserved for strict jobs, anyReserved whether any slot is. blocked reports
+// whether s's backing storage cannot accept a new job. Callers hold p.mu.
+func (p *Pool) considerLocked(c *candidates, s *slot, r Request, reserved, anyReserved bool, blocked func(*slot) bool) {
 	if reserved && !r.Strict {
 		return
 	}
 	if !p.needsWipe(s, r.Owner, r.Strict) {
+		if blocked != nil && blocked(s) {
+			c.storageBlocked = true
+			return
+		}
 		a := affinity(s, r.Owner, r.TargetID, r.Strict, reserved)
 		if c.clean == nil || a < c.aff || (a == c.aff && warmer(s, c.clean, a, r.Predicted)) {
 			c.clean, c.aff = s, a
@@ -201,6 +213,10 @@ func (p *Pool) considerLocked(c *candidates, s *slot, r Request, reserved, anyRe
 	keeps := p.othersWarmLocked(s)
 	if r.Strict && anyReserved && !reserved && !worthless(s.Owner) && keeps == 0 {
 		c.skipped = true // the owner's last warm cache: wait for a reserved slot
+		return
+	}
+	if blocked != nil && blocked(s) {
+		c.storageBlocked = true
 		return
 	}
 	tier, used := sacrifice(s, keeps)

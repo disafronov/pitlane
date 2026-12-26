@@ -50,7 +50,7 @@ const waitingFor = computed(() => {
       by[r] = (by[r] ?? 0) + t.waiting
     }
   }
-  const short: Record<WaitReason, string> = { slot: 'for a slot', memory: 'for memory', strict_slot: 'for a strict slot' }
+  const short: Record<WaitReason, string> = { slot: 'for a slot', memory: 'for memory', strict_slot: 'for a strict slot', disk: 'for disk space' }
   return (Object.keys(by) as WaitReason[]).map((r) => ({ reason: r, n: by[r]!, label: short[r] }))
 })
 

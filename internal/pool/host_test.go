@@ -26,7 +26,7 @@ func testHost(t *testing.T) *hostEnv {
 		memoryMax:  filepath.Join(dir, "memory.max"),
 		hostname:   fail,
 		executable: fail,
-		statfs:     func(string) (int64, int64, error) { return 0, 0, errors.New("not faked") },
+		statfs:     func(string) (DiskStats, error) { return DiskStats{}, errors.New("not faked") },
 	}
 }
 
@@ -34,15 +34,18 @@ func TestDiskSpaceUsesDockerRoot(t *testing.T) {
 	p := newTestPool("owner")
 	p.env = testHost(t)
 	var asked string
-	p.env.statfs = func(path string) (int64, int64, error) { asked = path; return 100, 40, nil }
+	p.env.statfs = func(path string) (DiskStats, error) {
+		asked = path
+		return DiskStats{TotalBytes: 100, FreeBytes: 40}, nil
+	}
 	p.cfg.StateFile = filepath.Join(t.TempDir(), "slots.json")
-	if _, _, err := p.DiskSpace(); err != nil || asked != filepath.Dir(p.cfg.StateFile) {
+	if _, _, err := p.DiskSpace(context.Background()); err != nil || asked != filepath.Dir(p.cfg.StateFile) {
 		t.Fatalf("without Docker's directory: %q %v", asked, err)
 	}
 	if err := os.Mkdir(p.env.dockerRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	total, free, err := p.DiskSpace()
+	total, free, err := p.DiskSpace(context.Background())
 	if err != nil || total != 100 || free != 40 || asked != p.env.dockerRoot {
 		t.Fatalf("got %d %d %v on %q", total, free, err, asked)
 	}

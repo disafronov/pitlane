@@ -28,7 +28,7 @@ type TargetState struct {
 	Desired int    `json:"desired"`
 	Waiting int    `json:"waiting"`
 	// WaitReason says why jobs wait (pool.WaitSlot, WaitMemory,
-	// WaitStrictSlot), "" when none does.
+	// WaitStrictSlot, WaitDisk), "" when none does.
 	WaitReason string        `json:"waitReason,omitempty"`
 	Runners    []RunnerState `json:"runners"`
 }

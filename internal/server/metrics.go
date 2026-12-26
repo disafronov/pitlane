@@ -94,18 +94,20 @@ func (s *Server) metricsAllowed(r *http.Request) bool {
 
 // metricsData is everything /metrics reports.
 type metricsData struct {
-	Version   string
-	StartTime time.Time // zero when unknown
-	DockerUp  bool
-	Slots     []pool.SlotState
-	Targets   []scaler.TargetState
-	Results   map[string]int64
-	Durations []float64 // seconds, jobs finished in the window
-	Waits     []float64 // seconds, jobs started in the window
-	MemPeaks  []float64 // bytes, measured jobs finished in the last 7 days
-	DiskTotal int64
-	DiskFree  int64
-	DiskOK    bool
+	Version        string
+	StartTime      time.Time // zero when unknown
+	DockerUp       bool
+	Slots          []pool.SlotState
+	Targets        []scaler.TargetState
+	Results        map[string]int64
+	Durations      []float64 // seconds, jobs finished in the window
+	Waits          []float64 // seconds, jobs started in the window
+	MemPeaks       []float64 // bytes, measured jobs finished in the last 7 days
+	DiskTotal      int64
+	DiskFree       int64
+	DiskInodes     int64
+	DiskInodesFree int64
+	DiskOK         bool
 	// ActionsCache is nil when the actions cache server is not running.
 	ActionsCache *cache.Stats
 	// SlotWipes counts slot rebuilds before a job since start, by reason.
@@ -143,8 +145,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, http.StatusInternalServerError, "metrics_jobs", "cannot read the job history", herr)
 		return
 	}
-	if total, free, err := s.pool.DiskSpace(); err == nil {
-		d.DiskTotal, d.DiskFree, d.DiskOK = total, free, true
+	if st, err := s.pool.DiskStats(ctx); err == nil {
+		d.DiskTotal, d.DiskFree, d.DiskOK = st.TotalBytes, st.FreeBytes, true
+		d.DiskInodes, d.DiskInodesFree = st.TotalInodes, st.FreeInodes
 	}
 	if s.cache != nil {
 		st := s.cache.Stats()
@@ -288,7 +291,7 @@ func (p promWriter) targetMetrics(targets []scaler.TargetState) {
 		p.sample("pitlane_runners", []string{"target", name, "label", t.ScaleSetName, "state", "busy"}, float64(busy))
 		p.sample("pitlane_runners", []string{"target", name, "label", t.ScaleSetName, "state", "idle"}, float64(len(t.Runners)-busy))
 	}
-	p.head("pitlane_jobs_waiting", "gauge", "Jobs assigned by GitHub that wait, per target and reason (slot, memory, strict_slot).")
+	p.head("pitlane_jobs_waiting", "gauge", "Jobs assigned by GitHub that wait, per target and reason (slot, memory, strict_slot, disk).")
 	for _, t := range targets {
 		reason := t.WaitReason
 		if reason == "" {
@@ -338,10 +341,16 @@ func (p promWriter) jobMetrics(d metricsData) {
 // known.
 func (p promWriter) hostMetrics(d metricsData) {
 	if d.DiskOK {
-		p.head("pitlane_disk_free_bytes", "gauge", "Free bytes on Docker's filesystem.")
+		p.head("pitlane_disk_free_bytes", "gauge", "Free bytes on the filesystem holding Docker's data.")
 		p.sample("pitlane_disk_free_bytes", nil, float64(d.DiskFree))
-		p.head("pitlane_disk_total_bytes", "gauge", "Size of Docker's filesystem in bytes.")
+		p.head("pitlane_disk_total_bytes", "gauge", "Size of the filesystem holding Docker's data in bytes.")
 		p.sample("pitlane_disk_total_bytes", nil, float64(d.DiskTotal))
+		if d.DiskInodes > 0 {
+			p.head("pitlane_disk_inodes_free", "gauge", "Free inodes on the filesystem holding Docker's data.")
+			p.sample("pitlane_disk_inodes_free", nil, float64(d.DiskInodesFree))
+			p.head("pitlane_disk_inodes_total", "gauge", "Inodes on the filesystem holding Docker's data.")
+			p.sample("pitlane_disk_inodes_total", nil, float64(d.DiskInodes))
+		}
 	}
 	if c := d.ActionsCache; c != nil {
 		p.head("pitlane_actions_cache_bytes", "gauge", "Bytes stored by the actions cache.")

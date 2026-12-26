@@ -34,13 +34,15 @@ type fakeSlotOps struct {
 	merges      []string
 	recreates   int
 	// failures to inject
-	removeErr   error
-	recreateErr error
-	mergeErr    error
-	storeFull   bool              // the slot already has a pnpm store
-	stores      int               // slotStoreEmpty calls
-	outputs     map[string]string // exec output per script
-	onWipe      func(slot int)    // runs on each wipe (outside mu)
+	removeErr    error
+	recreateErr  error
+	mergeErr     error
+	storeFull    bool                         // the slot already has a pnpm store
+	stores       int                          // slotStoreEmpty calls
+	outputs      map[string]string            // exec output per script
+	outputsByBox map[string]map[string]string // exec output per container and script
+	execFn       func(context.Context, string, string) (string, int, error)
+	onWipe       func(slot int) // runs on each wipe (outside mu)
 }
 
 func (f *fakeSlotOps) removeVolume(_ context.Context, name string) error {
@@ -50,9 +52,13 @@ func (f *fakeSlotOps) removeVolume(_ context.Context, name string) error {
 	return f.removeErr
 }
 
-func (f *fakeSlotOps) exec(_ context.Context, _, script string) (string, int, error) {
+func (f *fakeSlotOps) exec(ctx context.Context, box, script string) (string, int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	if f.execFn != nil {
+		fn := f.execFn
+		f.mu.Unlock()
+		return fn(ctx, box, script)
+	}
 	f.scripts = append(f.scripts, script)
 	code, err := f.code, f.err
 	if c, ok := f.codes[script]; ok {
@@ -61,7 +67,14 @@ func (f *fakeSlotOps) exec(_ context.Context, _, script string) (string, int, er
 	if e, ok := f.errs[script]; ok {
 		err = e
 	}
-	return f.outputs[script], code, err
+	out := f.outputs[script]
+	if perBox, ok := f.outputsByBox[box]; ok {
+		if v, ok := perBox[script]; ok {
+			out = v
+		}
+	}
+	f.mu.Unlock()
+	return out, code, err
 }
 
 func (f *fakeSlotOps) auditBinfmt(context.Context) {}

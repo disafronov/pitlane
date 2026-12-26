@@ -63,7 +63,7 @@ export interface RunnerState {
 }
 
 /** Why a target's jobs wait. */
-export type WaitReason = 'slot' | 'memory' | 'strict_slot'
+export type WaitReason = 'slot' | 'memory' | 'strict_slot' | 'disk'
 
 export interface TargetState extends Target {
   status: string
@@ -401,12 +401,14 @@ export const waitLabel: Record<WaitReason, string> = {
   slot: 'waiting for a slot',
   memory: 'waiting for memory',
   strict_slot: 'waiting for a strict slot',
+  disk: 'waiting for disk space',
 }
 
 export const waitTitle: Record<WaitReason, string> = {
   slot: 'Every slot is busy.',
   memory: 'A slot is free, but the memory predicted for this job does not fit next to the running jobs. It starts when one of them finishes.',
   strict_slot: 'Strict jobs only use the slots reserved for them, or an empty slot, so they never wipe a warm cache. One will be free shortly.',
+  disk: 'The filesystem this job would write to is below the minimum free disk space or out of inodes. Pitlane prunes idle caches and starts the job automatically once space is free.',
 }
 
 /** Why a job that has not started yet waits ('' when unknown or not waiting). */

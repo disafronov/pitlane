@@ -50,6 +50,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	fp.wipes = map[string]int64{pool.WipeStrict: 3}
 	fp.setMem(pool.MemoryState{Enabled: true, Budget: 8 << 30, Predicted: 2 << 30, Committed: 3 << 30})
 	fp.diskTotal, fp.diskFree, fp.diskErr = 100<<30, 40<<30, nil
+	fp.diskInodes, fp.diskInFree = 1000, 250
 	s.cfg.Version = "v9.9"
 	now := time.Now().Unix()
 	if err := st.UpsertJob(store.Job{TargetID: 1, JobID: "j1", RunID: 1, Owner: "acme", Repo: "api", RunnerName: "pitlane-a",
@@ -71,6 +72,8 @@ func TestMetricsEndpoint(t *testing.T) {
 		"pitlane_job_duration_seconds_count 1",
 		"pitlane_job_wait_seconds_count 1",
 		"pitlane_disk_free_bytes 42949672960",
+		"pitlane_disk_inodes_free 250",
+		"pitlane_disk_inodes_total 1000",
 	} {
 		if !bodyHas(w, want+"\n") {
 			t.Errorf("missing %q in:\n%s", want, w.Body)

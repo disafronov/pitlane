@@ -60,11 +60,11 @@ func TestPing(t *testing.T) {
 }
 
 func TestRealStatfs(t *testing.T) {
-	total, free, err := statfs(t.TempDir())
-	if err != nil || total <= 0 || free < 0 || free > total {
-		t.Fatalf("statfs: %d %d %v", total, free, err)
+	st, err := statfs(t.TempDir())
+	if err != nil || st.TotalBytes <= 0 || st.FreeBytes < 0 || st.FreeBytes > st.TotalBytes {
+		t.Fatalf("statfs: %+v %v", st, err)
 	}
-	if _, _, err := statfs(filepath.Join(t.TempDir(), "missing")); err == nil {
+	if _, err := statfs(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("a missing path must be an error")
 	}
 	if realHost.statfs == nil || realHost.hostname == nil || realHost.executable == nil {
