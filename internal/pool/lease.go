@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -61,6 +62,15 @@ func (p *Pool) wipeFailed(i int, err error) {
 func (p *Pool) Prepare(ctx context.Context, l Lease) error {
 	if l.wipe {
 		if err := p.wipeForLease(ctx, l); err != nil {
+			// A strict wipe may have allocated and mounted the throwaway
+			// tool cache before failing. The slot stays dirty for the retry
+			// loop, but the named volumes must not leak from the abandoned
+			// launch.
+			if l.Strict {
+				if cerr := p.cleanupStrictLease(ctx, l); cerr != nil {
+					p.log.Error("clean up strict throwaway cache after failed wipe", "slot", l.Slot, "error", cerr)
+				}
+			}
 			return err
 		}
 	}
@@ -205,6 +215,44 @@ func (p *Pool) removeStrictVolumes(ctx context.Context, runner string) error {
 	return first
 }
 
+// strictRunnerFromToolVol extracts the runner name from a strict throwaway
+// tool cache volume name ("" when vol is not one).
+func strictRunnerFromToolVol(vol string) string {
+	rest, ok := strings.CutPrefix(vol, strictVolumePrefix)
+	if !ok {
+		return ""
+	}
+	runner, ok := strings.CutSuffix(rest, "-tools")
+	if !ok {
+		return ""
+	}
+	return runner
+}
+
+// cleanupStrictLease detaches a strict lease's throwaway tool cache from the
+// slot daemon (when one was mounted) and removes both throwaway volumes. It
+// is used for abandoned leases and failed strict preparations that never
+// reached a runner, so no strict job data remains mounted or pinned.
+func (p *Pool) cleanupStrictLease(ctx context.Context, l Lease) error {
+	runner := l.Runner
+	var first error
+	if vol := p.slotToolVol(l.Slot); strings.HasPrefix(vol, strictVolumePrefix) {
+		if runner == "" {
+			runner = strictRunnerFromToolVol(vol)
+		}
+		if err := p.ops().syncToolVol(ctx, l.Slot, ""); err != nil {
+			p.log.Error("detach strict tool cache", "slot", l.Slot, "volume", vol, "error", err)
+			first = err
+		} else {
+			p.setSlotToolVol(l.Slot, "")
+		}
+	}
+	if err := p.removeStrictVolumes(ctx, runner); err != nil && first == nil {
+		first = err
+	}
+	return first
+}
+
 // clearDir returns a command removing everything in dir (hidden files
 // included) except the top-level entries named in keep.
 func clearDir(dir string, keep ...string) string {
@@ -256,7 +304,10 @@ func (p *Pool) Release(ctx context.Context, l Lease) {
 // Abandon gives back a lease whose runner never started (its job was
 // canceled meanwhile). Nothing ran in the slot, so it is not cleaned: the
 // reservation is dropped and the slot is free again. A wipe not done yet
-// stays to do, so it is left to the next lease.
+// stays to do, so it is left to the next lease. A strict lease that already
+// reached Prepare has allocated and mounted its name-based throwaway cache:
+// Abandon detaches and removes it so the abandoned launch leaves no strict
+// volume pinned.
 func (p *Pool) Abandon(ctx context.Context, l Lease) {
 	p.mu.Lock()
 	p.unreserveLocked(l.Slot)
@@ -268,11 +319,17 @@ func (p *Pool) Abandon(ctx context.Context, l Lease) {
 		s.wiping = false
 	}
 	p.mu.Unlock()
+	var strictErr error
+	if l.Strict {
+		strictErr = p.cleanupStrictLease(ctx, l)
+	}
 	switch {
 	case retire:
 		p.removeRetired(ctx, l.Slot)
 	case dirty:
 		p.setStatus(l.Slot, statusError, "slot must be rebuilt before reuse")
+	case strictErr != nil:
+		p.setStatus(l.Slot, statusError, "strict cleanup failed: "+strictErr.Error())
 	case ok && status != statusReady && status != statusBusy:
 		// A failed Prepare already took the slot out of service (for example
 		// after syncToolVol removed its daemon): leave it for the retry loop

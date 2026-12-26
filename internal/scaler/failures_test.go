@@ -215,6 +215,28 @@ func TestLaunchKeepsSlotBeingRebuilt(t *testing.T) {
 	}
 }
 
+// A strict launch whose Prepare failed in the rebuild step hands the lease
+// back through Abandon so the throwaway cache allocated before Prepare is
+// cleaned up, while the dirty slot stays with the pool's rebuild loop.
+func TestLaunchStrictRebuildFailureAbandonsThrowawayCache(t *testing.T) {
+	h := newHarness(t, store.Target{Kind: "org", Owner: "acme", Enabled: true, MaxRunners: 4}, 4)
+	h.p.prepErr = fmt.Errorf("wipe: %w", pool.ErrSlotRebuilding)
+	h.t.mu.Lock()
+	h.t.starting, h.t.desired = 1, 1
+	h.t.mu.Unlock()
+	h.t.launch(pool.Lease{Slot: 3, Owner: pool.StrictOwner, Strict: true})
+	got := h.p.snapshot()
+	if len(got.abandoned) != 1 || len(got.released) != 0 || len(got.started) != 0 {
+		t.Fatalf("abandoned %v released %v started %d", got.abandoned, got.released, len(got.started))
+	}
+	if got.abandoned[0].Runner == "" {
+		t.Fatal("strict lease abandoned before its runner name was assigned")
+	}
+	if h.startingCount() != 0 {
+		t.Fatal("the launch is over")
+	}
+}
+
 // A target switched to strict while its slot was being prepared must not run
 // a runner in a slot prepared for the shared mode.
 func TestLaunchDropsSlotPreparedBeforeStrict(t *testing.T) {

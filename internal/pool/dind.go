@@ -68,10 +68,15 @@ func (p *Pool) ensureSlotLocked(ctx context.Context, i int) error {
 		}
 	case err != nil:
 		return fmt.Errorf("inspect dind: %w", err)
-	case info.Config.Labels[LabelRAMDisk] != ramLabel(cfg.RAMDiskGB):
-		return p.upgradeDind(ctx, i, info.Config.Labels, true)
-	case info.Config.Labels[LabelSpec] != slotSpecVersion:
-		return p.upgradeDind(ctx, i, info.Config.Labels, false)
+	case dindLabels(info)[LabelRAMDisk] != ramLabel(cfg.RAMDiskGB):
+		return p.upgradeDind(ctx, i, dindLabels(info), true)
+	case dindLabels(info)[LabelSpec] != slotSpecVersion:
+		return p.upgradeDind(ctx, i, dindLabels(info), false)
+	case !dindHasToolVol(info, p.slotToolVol(i)):
+		// The actual mount/label of the existing daemon no longer matches
+		// the slot's desired tool cache (changed cache scope, restored or
+		// adopted owner): recreate it without touching its slot volumes.
+		return p.upgradeDind(ctx, i, dindLabels(info), false)
 	case info.State != nil && info.State.Running:
 		p.setSlotRAM(i, cfg.RAMDiskGB)
 		if cfg.Mirror {
@@ -85,6 +90,43 @@ func (p *Pool) ensureSlotLocked(ctx context.Context, i int) error {
 	}
 	p.setSlotRAM(i, cfg.RAMDiskGB)
 	return p.startDind(ctx, cfg, i)
+}
+
+// dindLabels returns the container labels of an inspected slot daemon.
+func dindLabels(info container.InspectResponse) map[string]string {
+	if info.Config == nil {
+		return nil
+	}
+	return info.Config.Labels
+}
+
+// mountedToolVol returns the volume name mounted at the runner's tool cache
+// path and whether the inspect result carried mount information. A nil
+// Mounts slice means the API response omitted mounts (older fakes/tests):
+// callers then fall back to the daemon label.
+func mountedToolVol(mounts []container.MountPoint) (vol string, known bool) {
+	if mounts == nil {
+		return "", false
+	}
+	for _, m := range mounts {
+		if m.Destination == runnerToolDir {
+			return m.Name, true
+		}
+	}
+	return "", true
+}
+
+// dindHasToolVol reports whether the inspected daemon has the wanted tool
+// cache volume mounted and labeled. Both the actual mount and LabelToolVol
+// must agree when mount information is available.
+func dindHasToolVol(info container.InspectResponse, want string) bool {
+	if dindLabels(info)[LabelToolVol] != want {
+		return false
+	}
+	if vol, known := mountedToolVol(info.Mounts); known {
+		return vol == want
+	}
+	return true
 }
 
 // ensureSlotResources creates the slot's network and the disk volumes its

@@ -85,7 +85,7 @@ func (d dockerSlotOps) syncToolVol(ctx context.Context, slot int, toolVol string
 	case err != nil:
 		return fmt.Errorf("inspect dind: %w", err)
 	}
-	if info.Config != nil && info.Config.Labels[LabelToolVol] == toolVol {
+	if dindHasToolVol(info, toolVol) {
 		p.setSlotToolVol(slot, toolVol)
 		return nil
 	}

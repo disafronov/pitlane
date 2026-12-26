@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -496,5 +497,253 @@ func TestSyncToolVolFailureAfterRemoveNotReady(t *testing.T) {
 	}
 	if _, ok := p.Acquire(context.Background(), "acme", 1, false); ok {
 		t.Fatal("a slot whose daemon is missing must not be acquired")
+	}
+}
+
+// Abandoning a strict lease after Prepare must detach the throwaway tool
+// cache from the slot daemon and remove both throwaway volumes: no job ran,
+// but the named volumes were already allocated and mounted before JIT
+// registration.
+func TestStrictAbandonDetachesAndRemovesThrowawayToolCache(t *testing.T) {
+	ops := &fakeSlotOps{}
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: StrictOwner, TargetID: 1})
+	p.sops = ops
+	p.externals[0] = externalsKey("sha256:runner")
+	l := Lease{Slot: 0, Owner: StrictOwner, TargetID: 1, Strict: true, Runner: "pitlane-a"}
+	if err := p.Prepare(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	cache, tools := strictVolumes("pitlane-a")
+	if got := p.slotToolVol(0); got != tools {
+		t.Fatalf("prepared tool volume %q, want %q", got, tools)
+	}
+
+	p.Abandon(context.Background(), l)
+	if got := p.slotToolVol(0); got != "" {
+		t.Fatalf("abandoned strict slot still has tool volume %q", got)
+	}
+	if len(ops.syncVols) != 2 || ops.syncVols[1] != "" {
+		t.Fatalf("abandon must detach the tool cache, synced %v", ops.syncVols)
+	}
+	if got := strings.Join(ops.removed, ","); got != cache+","+tools {
+		t.Fatalf("removed volumes %v, want %s,%s", ops.removed, cache, tools)
+	}
+	if s := p.slots[0]; s.Status != statusReady || s.dirty {
+		t.Fatalf("abandoned slot state %+v dirty=%v", s.SlotState, s.dirty)
+	}
+}
+
+// An abandoned strict lease that never reached Prepare must not detach the
+// previous owner's warm tool cache or wipe the slot.
+func TestStrictAbandonBeforePrepareKeepsPreviousSlot(t *testing.T) {
+	ops := &fakeSlotOps{}
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusReady, Owner: "other", TargetID: 9})
+	p.sops = ops
+	p.slots[0].toolVol = "pitlane-toolcache-other"
+	l, ok := p.Acquire(context.Background(), "acme", 1, true)
+	if !ok || !l.Strict || !l.wipe || l.Runner != "" {
+		t.Fatalf("acquired lease %+v ok=%v", l, ok)
+	}
+	p.Abandon(context.Background(), l)
+	if ops.wipes != 0 || len(ops.syncVols) != 0 || len(ops.removed) != 0 {
+		t.Fatalf("unprepared strict abandon touched the slot: wipes=%d synced=%v removed=%v", ops.wipes, ops.syncVols, ops.removed)
+	}
+	if s := p.slots[0]; s.Status != statusReady || s.wiping || s.Owner != "other" || s.toolVol != "pitlane-toolcache-other" {
+		t.Fatalf("slot %+v", s)
+	}
+}
+
+// A strict Prepare failing in the wipe step leaves the slot dirty, but must
+// still detach and remove any throwaway cache it allocated before failing.
+func TestStrictPrepareWipeFailureCleansThrowawayCache(t *testing.T) {
+	cache, tools := strictVolumes("pitlane-a")
+	for _, tc := range []struct {
+		name       string
+		partial    string // tool volume a partially successful wipe left mounted
+		wantDetach bool
+	}{
+		{"nothing mounted", "", false},
+		{"mounted before failure", tools, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := &fakeSlotOps{wipeErr: errors.New("volume in use")}
+			p := newTestPool("owner", SlotState{Index: 0, Status: statusReady, Owner: "other", TargetID: 9})
+			p.sops = ops
+			l, ok := p.Acquire(context.Background(), "acme", 1, true)
+			if !ok || !l.wipe {
+				t.Fatalf("acquired lease %+v ok=%v", l, ok)
+			}
+			l.Runner = "pitlane-a"
+			p.slots[0].toolVol = tc.partial
+			if err := p.Prepare(context.Background(), l); !errors.Is(err, ErrSlotRebuilding) {
+				t.Fatalf("Prepare: %v", err)
+			}
+			if got := strings.Join(ops.removed, ","); got != cache+","+tools {
+				t.Fatalf("removed volumes %v, want %s,%s", ops.removed, cache, tools)
+			}
+			if tc.wantDetach && (len(ops.syncVols) == 0 || ops.syncVols[len(ops.syncVols)-1] != "") {
+				t.Fatalf("partially mounted throwaway cache was not detached: %v", ops.syncVols)
+			}
+			if !tc.wantDetach && len(ops.syncVols) != 0 {
+				t.Fatalf("unexpected detach calls: %v", ops.syncVols)
+			}
+			if s := p.slots[0]; !s.dirty || s.Owner != "other" || s.Status != statusError {
+				t.Fatalf("failed wipe must keep the slot dirty with its previous owner, got %+v dirty=%v", s.SlotState, s.dirty)
+			}
+		})
+	}
+}
+
+// syncToolVol must trust the container's actual tool cache mount, not only its
+// LabelToolVol: a stale label with a different actual mount still needs the
+// daemon recreated so a job container cannot resolve the tool cache to the
+// wrong volume.
+func TestSyncToolVolRecreatesOnActualMountMismatch(t *testing.T) {
+	const vol = "pitlane-toolcache-acme"
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
+	p.sops = &fakeSlotOps{}
+	p.slots[0].toolVol = vol
+	for _, v := range append(slotVolumes(0), vol) {
+		p.chowned[v] = true
+	}
+	var removed atomic.Bool
+	createdCh := make(chan toolCreateRequest, 1)
+	routes := toolMountRoutes(t, nil, func(req *toolCreateRequest, w http.ResponseWriter, r *http.Request) {
+		createdCh <- *req
+		reply(map[string]string{"Id": "new"})(w, r)
+	})
+	routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+	routes["GET /containers/pitlane-slot-0/json"] = func(w http.ResponseWriter, r *http.Request) {
+		if removed.Load() {
+			replyStatus(http.StatusNotFound)(w, r)
+			return
+		}
+		reply(map[string]any{
+			"Id": "c",
+			"Config": map[string]any{"Labels": map[string]string{
+				LabelSpec: slotSpecVersion, LabelToolVol: vol,
+			}},
+			"Mounts": []map[string]any{{"Type": "volume", "Name": "pitlane-toolcache-other", "Destination": runnerToolDir}},
+			"State":  map[string]any{"Running": true},
+		})(w, r)
+	}
+	routes["DELETE /containers/pitlane-slot-0"] = func(w http.ResponseWriter, r *http.Request) {
+		removed.Store(true)
+		replyStatus(http.StatusNoContent)(w, r)
+	}
+	routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+	newDockerAPI(t, p, routes)
+	if err := (dockerSlotOps{p}).syncToolVol(context.Background(), 0, vol); err != nil {
+		t.Fatal(err)
+	}
+	if !removed.Load() {
+		t.Fatal("daemon with a stale actual tool cache mount was kept")
+	}
+	created := <-createdCh
+	if !hasMountRequest(created, vol) || created.Labels[LabelToolVol] != vol {
+		t.Fatalf("recreated daemon: labels=%v mounts=%+v", created.Labels, created.HostConfig.Mounts)
+	}
+}
+
+// A restored slot whose daemon still mounts the previous cache scope's tool
+// cache volume must be reconciled on startup from the actual mount/label, not
+// only from the desired slot state.
+func TestEnsureSlotReconcilesStaleToolCacheMount(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oldLabel string
+		oldMount string
+	}{
+		{"scope changed", "pitlane-toolcache-acme", "pitlane-toolcache-acme"},
+		{"label and actual mount disagree", "pitlane-toolcache", "pitlane-toolcache-acme"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const want = "pitlane-toolcache"
+			p := newTestPool("shared")
+			p.sops = &fakeSlotOps{}
+			p.restored[0] = persistedSlot{Owner: "acme"}
+			p.slots[0] = p.restoredSlotLocked(0)
+			if got := p.slotToolVol(0); got != want {
+				t.Fatalf("restored slot tool volume %q, want %q", got, want)
+			}
+			for _, v := range append(slotVolumes(0), want) {
+				p.chowned[v] = true
+			}
+			var removed atomic.Bool
+			createdCh := make(chan toolCreateRequest, 1)
+			routes := toolMountRoutes(t, nil, func(req *toolCreateRequest, w http.ResponseWriter, r *http.Request) {
+				createdCh <- *req
+				reply(map[string]string{"Id": "new"})(w, r)
+			})
+			routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+			routes["GET /containers/json"] = reply([]map[string]any{})
+			routes["GET /containers/pitlane-slot-0/json"] = func(w http.ResponseWriter, r *http.Request) {
+				if removed.Load() {
+					replyStatus(http.StatusNotFound)(w, r)
+					return
+				}
+				reply(map[string]any{
+					"Id": "c",
+					"Config": map[string]any{"Labels": map[string]string{
+						LabelSpec: slotSpecVersion, LabelToolVol: tc.oldLabel,
+					}},
+					"Mounts": []map[string]any{{"Type": "volume", "Name": tc.oldMount, "Destination": runnerToolDir}},
+					"State":  map[string]any{"Running": true},
+				})(w, r)
+			}
+			routes["DELETE /containers/pitlane-slot-0"] = func(w http.ResponseWriter, r *http.Request) {
+				removed.Store(true)
+				replyStatus(http.StatusNoContent)(w, r)
+			}
+			routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+			newDockerAPI(t, p, routes)
+			if err := p.ensureSlot(context.Background(), 0); err != nil {
+				t.Fatal(err)
+			}
+			if !removed.Load() {
+				t.Fatal("stale slot daemon was not recreated on startup")
+			}
+			created := <-createdCh
+			if !hasMountRequest(created, want) || created.Labels[LabelToolVol] != want {
+				t.Fatalf("recreated daemon: labels=%v mounts=%+v", created.Labels, created.HostConfig.Mounts)
+			}
+		})
+	}
+}
+
+// A slot with a running runner must not have its daemon recreated on startup:
+// the mismatch is deferred until the job is released.
+func TestEnsureSlotDefersStaleToolCacheMountWhileRunnerRuns(t *testing.T) {
+	const want = "pitlane-toolcache"
+	p := newTestPool("shared")
+	p.sops = &fakeSlotOps{}
+	p.restored[0] = persistedSlot{Owner: "acme"}
+	p.slots[0] = p.restoredSlotLocked(0)
+	for _, v := range append(slotVolumes(0), want) {
+		p.chowned[v] = true
+	}
+	routes := map[string]http.HandlerFunc{
+		"GET /networks/pitlane-slot-0": reply(map[string]string{"Id": "net"}),
+		"GET /containers/pitlane-slot-0/json": reply(map[string]any{
+			"Id": "c",
+			"Config": map[string]any{"Labels": map[string]string{
+				LabelSpec: slotSpecVersion, LabelToolVol: "pitlane-toolcache-acme",
+			}},
+			"Mounts": []map[string]any{{"Type": "volume", "Name": "pitlane-toolcache-acme", "Destination": runnerToolDir}},
+			"State":  map[string]any{"Running": true},
+		}),
+		"GET /containers/json": reply([]map[string]any{{
+			"Id": "runner", "Labels": map[string]string{LabelRole: "runner", LabelSlot: "0"},
+		}}),
+	}
+	api := newDockerAPI(t, p, routes)
+	if err := p.ensureSlot(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if calls := api.called(); slices.Contains(calls, "DELETE /containers/pitlane-slot-0") || slices.Contains(calls, "POST /containers/create") {
+		t.Fatalf("a running runner's slot daemon was recreated: calls %v", calls)
+	}
+	if !p.slots[0].upgrade {
+		t.Fatal("mismatched tool cache mount was not scheduled for recreation after the job")
 	}
 }

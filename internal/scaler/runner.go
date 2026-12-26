@@ -59,7 +59,14 @@ func (t *target) launch(lease pool.Lease) {
 	}
 	if err := t.m.pool.Prepare(t.ctx, lease); err != nil {
 		t.log.Error("prepare slot", "slot", lease.Slot, "error", err)
-		if !errors.Is(err, pool.ErrSlotRebuilding) {
+		if errors.Is(err, pool.ErrSlotRebuilding) {
+			if lease.Strict {
+				// The slot stays dirty for the pool to rebuild, but a strict
+				// lease may already have allocated/mounted its throwaway
+				// cache; Abandon detaches and removes it.
+				t.m.pool.Abandon(context.Background(), lease)
+			}
+		} else {
 			t.m.pool.Release(context.Background(), lease)
 		}
 		return
