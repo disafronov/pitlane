@@ -157,7 +157,7 @@ jobs take any slot, cheapest wipe first).
 | Cache | Scope | Location |
 | --- | --- | --- |
 | Docker images, layers, build cache | per slot | `pitlane-slot-N-docker` volume |
-| Toolchains (`setup-*` actions) | per owner (or global) | `pitlane-toolcache-<owner>` volume → `/opt/hostedtoolcache` (runner and slot daemon, so `container:` jobs get it at `/__t`) |
+| Toolchains (`setup-*` actions) | per owner (or global) | `pitlane-toolcache-<owner>` volume → `/opt/hostedtoolcache` (runner and slot daemon, so `container:` jobs get it at `/__t`); the daemon keeps it mounted while idle, so it is not evicted as an unused cache under disk pressure |
 | npm, yarn, bun, pip, Go modules | per owner (or global) | `pitlane-cache-<owner>` volume → `/home/runner/.cache` |
 | pnpm store | per owner (or global), hardlinked into each slot | `pitlane-cache-<owner>.pnpm` volume (never mounted) ↔ `_work/.pnpm-store` in `pitlane-slot-N-work` |
 | `actions/cache` entries | per repository and branch, within one owner (strict jobs: GitHub's cache) | `<data dir>/actions-cache` |

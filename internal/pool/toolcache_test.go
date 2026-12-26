@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/docker/docker/api/types/mount"
@@ -242,5 +243,258 @@ func TestAdoptedRunnerToolCache(t *testing.T) {
 	}, "running", 0)
 	if got := p.slotToolVol(0); got != "pitlane-strict-pitlane-a-tools" {
 		t.Fatalf("adopted strict runner tool volume %q", got)
+	}
+}
+
+type toolCreateRequest struct {
+	Labels     map[string]string `json:"Labels"`
+	HostConfig struct {
+		Mounts []struct {
+			Type   string `json:"Type"`
+			Source string `json:"Source"`
+			Target string `json:"Target"`
+		} `json:"Mounts"`
+	} `json:"HostConfig"`
+}
+
+// toolMountRoutes answers the chown init containers of vols (with distinct
+// container IDs) and hands slot 0's daemon create request to dindCreate.
+func toolMountRoutes(t *testing.T, vols []string, dindCreate func(*toolCreateRequest, http.ResponseWriter, *http.Request)) map[string]http.HandlerFunc {
+	t.Helper()
+	routes := map[string]http.HandlerFunc{}
+	for _, v := range vols {
+		routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+		id := "init-" + v
+		routes["POST /containers/"+id+"/start"] = replyStatus(http.StatusNoContent)
+		routes["POST /containers/"+id+"/wait"] = reply(map[string]any{"StatusCode": 0})
+		routes["DELETE /containers/"+id] = replyStatus(http.StatusNoContent)
+	}
+	routes["POST /containers/create"] = func(w http.ResponseWriter, r *http.Request) {
+		var req toolCreateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode create: %v", err)
+			replyStatus(http.StatusBadRequest)(w, r)
+			return
+		}
+		if r.URL.Query().Get("name") != slotName(0) {
+			if len(req.HostConfig.Mounts) != 1 {
+				t.Errorf("volume init container mounts: %+v", req.HostConfig.Mounts)
+				replyStatus(http.StatusBadRequest)(w, r)
+				return
+			}
+			reply(map[string]string{"Id": "init-" + req.HostConfig.Mounts[0].Source})(w, r)
+			return
+		}
+		dindCreate(&req, w, r)
+	}
+	return routes
+}
+
+// Every path that creates a slot daemon with the tool cache volume must hold
+// volMu.RLock across the volume's chown and its ContainerCreate, just like
+// StartRunner: otherwise a concurrent disk reclaim can remove the chowned
+// (but not yet mounted) volume and Docker recreates it root-owned.
+func TestMountToolCachePathsHoldVolumeLock(t *testing.T) {
+	const vol = "pitlane-toolcache-acme"
+	checkMount := func(t *testing.T, p *Pool, createdCh <-chan toolCreateRequest, unprotected *atomic.Bool) {
+		t.Helper()
+		if unprotected.Load() {
+			t.Fatal("slot daemon was created without volMu.RLock held")
+		}
+		created := <-createdCh
+		if !hasMountRequest(created, vol) {
+			t.Fatalf("created without the tool cache mount: %+v", created.HostConfig.Mounts)
+		}
+		if !p.chowned[vol] {
+			t.Fatal("tool cache volume was not prepared (chowned) before its mount")
+		}
+	}
+	makeCreate := func(t *testing.T, p *Pool, createdCh chan<- toolCreateRequest, unprotected *atomic.Bool) func(*toolCreateRequest, http.ResponseWriter, *http.Request) {
+		return func(req *toolCreateRequest, w http.ResponseWriter, r *http.Request) {
+			if p.volMu.TryLock() {
+				p.volMu.Unlock()
+				unprotected.Store(true)
+			}
+			createdCh <- *req
+			reply(map[string]string{"Id": "dind"})(w, r)
+		}
+	}
+
+	t.Run("syncToolVol", func(t *testing.T) {
+		p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
+		p.sops = &fakeSlotOps{}
+		for _, v := range slotVolumes(0) {
+			p.chowned[v] = true
+		}
+		var removed atomic.Bool
+		createdCh := make(chan toolCreateRequest, 1)
+		var unprotected atomic.Bool
+		routes := toolMountRoutes(t, []string{vol}, makeCreate(t, p, createdCh, &unprotected))
+		routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+		routes["GET /containers/pitlane-slot-0/json"] = func(w http.ResponseWriter, r *http.Request) {
+			if removed.Load() {
+				replyStatus(http.StatusNotFound)(w, r)
+				return
+			}
+			reply(map[string]any{"Id": "c", "Config": map[string]any{"Labels": map[string]string{
+				LabelSpec: slotSpecVersion, LabelToolVol: "pitlane-toolcache-old",
+			}}, "State": map[string]any{"Running": true}})(w, r)
+		}
+		routes["DELETE /containers/pitlane-slot-0"] = func(w http.ResponseWriter, r *http.Request) {
+			removed.Store(true)
+			replyStatus(http.StatusNoContent)(w, r)
+		}
+		routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+		newDockerAPI(t, p, routes)
+		if err := (dockerSlotOps{p}).syncToolVol(context.Background(), 0, vol); err != nil {
+			t.Fatal(err)
+		}
+		checkMount(t, p, createdCh, &unprotected)
+		if got := p.slotToolVol(0); got != vol {
+			t.Fatalf("slot tool volume %q, want %q", got, vol)
+		}
+	})
+
+	t.Run("wipe", func(t *testing.T) {
+		p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
+		p.sops = &fakeSlotOps{}
+		createdCh := make(chan toolCreateRequest, 1)
+		var unprotected atomic.Bool
+		vols := append(slotDiskVolumes(0, false), vol)
+		routes := toolMountRoutes(t, vols, makeCreate(t, p, createdCh, &unprotected))
+		routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+		routes["GET /containers/json"] = reply([]map[string]string{})
+		routes["DELETE /containers/pitlane-slot-0"] = replyStatus(http.StatusNoContent)
+		for _, v := range slotVolumes(0) {
+			routes["DELETE /volumes/"+v] = replyStatus(http.StatusNoContent)
+		}
+		routes["GET /containers/pitlane-slot-0/json"] = replyStatus(http.StatusNotFound)
+		routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+		newDockerAPI(t, p, routes)
+		if err := (dockerSlotOps{p}).wipe(context.Background(), 0, vol); err != nil {
+			t.Fatal(err)
+		}
+		checkMount(t, p, createdCh, &unprotected)
+		if got := p.slotToolVol(0); got != vol {
+			t.Fatalf("slot tool volume %q, want %q", got, vol)
+		}
+	})
+
+	t.Run("restored slot", func(t *testing.T) {
+		p := newTestPool("owner")
+		p.sops = &fakeSlotOps{}
+		p.restored[0] = persistedSlot{Owner: "acme"}
+		p.slots[0] = p.restoredSlotLocked(0)
+		for _, v := range slotVolumes(0) {
+			p.chowned[v] = true
+		}
+		if got := p.slotToolVol(0); got != vol {
+			t.Fatalf("restored tool volume %q, want %q", got, vol)
+		}
+		createdCh := make(chan toolCreateRequest, 1)
+		var unprotected atomic.Bool
+		routes := toolMountRoutes(t, []string{vol}, makeCreate(t, p, createdCh, &unprotected))
+		routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+		routes["GET /containers/pitlane-slot-0/json"] = replyStatus(http.StatusNotFound)
+		routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+		newDockerAPI(t, p, routes)
+		if err := p.ensureSlot(context.Background(), 0); err != nil {
+			t.Fatal(err)
+		}
+		checkMount(t, p, createdCh, &unprotected)
+	})
+
+	t.Run("upgrade", func(t *testing.T) {
+		p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
+		p.slots[0].toolVol = vol
+		p.sops = &fakeSlotOps{}
+		for _, v := range slotVolumes(0) {
+			p.chowned[v] = true
+		}
+		var removed atomic.Bool
+		createdCh := make(chan toolCreateRequest, 1)
+		var unprotected atomic.Bool
+		routes := toolMountRoutes(t, []string{vol}, makeCreate(t, p, createdCh, &unprotected))
+		routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+		routes["GET /containers/json"] = reply([]map[string]string{})
+		routes["GET /containers/pitlane-slot-0/json"] = func(w http.ResponseWriter, r *http.Request) {
+			if removed.Load() {
+				replyStatus(http.StatusNotFound)(w, r)
+				return
+			}
+			reply(map[string]any{"Id": "c", "Config": map[string]any{"Labels": map[string]string{
+				LabelSpec: "5", LabelToolVol: vol,
+			}}, "State": map[string]any{"Running": true}})(w, r)
+		}
+		routes["DELETE /containers/pitlane-slot-0"] = func(w http.ResponseWriter, r *http.Request) {
+			removed.Store(true)
+			replyStatus(http.StatusNoContent)(w, r)
+		}
+		routes["POST /containers/pitlane-slot-0/start"] = replyStatus(http.StatusNoContent)
+		newDockerAPI(t, p, routes)
+		if err := p.ensureSlot(context.Background(), 0); err != nil {
+			t.Fatal(err)
+		}
+		checkMount(t, p, createdCh, &unprotected)
+	})
+}
+
+func hasMountRequest(req toolCreateRequest, source string) bool {
+	for _, m := range req.HostConfig.Mounts {
+		if m.Source == source && m.Target == runnerToolDir && m.Type == string(mount.TypeVolume) {
+			return true
+		}
+	}
+	return false
+}
+
+// A syncToolVol that removed the old daemon and then failed must leave the
+// slot in error; Abandon after that Prepare failure must not mark the missing
+// daemon ready again.
+func TestSyncToolVolFailureAfterRemoveNotReady(t *testing.T) {
+	const vol = "pitlane-toolcache-acme"
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
+	p.slots[0].toolVol = "pitlane-toolcache-old"
+	for _, v := range slotVolumes(0) {
+		p.chowned[v] = true
+	}
+	var removed atomic.Bool
+	routes := toolMountRoutes(t, []string{vol}, func(_ *toolCreateRequest, w http.ResponseWriter, r *http.Request) {
+		replyStatus(http.StatusInternalServerError)(w, r)
+	})
+	routes["GET /networks/pitlane-slot-0"] = reply(map[string]string{"Id": "net"})
+	routes["GET /containers/pitlane-slot-0/json"] = func(w http.ResponseWriter, r *http.Request) {
+		if removed.Load() {
+			replyStatus(http.StatusNotFound)(w, r)
+			return
+		}
+		reply(map[string]any{"Id": "c", "Config": map[string]any{"Labels": map[string]string{
+			LabelSpec: slotSpecVersion, LabelToolVol: "pitlane-toolcache-old",
+		}}, "State": map[string]any{"Running": true}})(w, r)
+	}
+	routes["DELETE /containers/pitlane-slot-0"] = func(w http.ResponseWriter, r *http.Request) {
+		removed.Store(true)
+		replyStatus(http.StatusNoContent)(w, r)
+	}
+	newDockerAPI(t, p, routes)
+
+	l := Lease{Slot: 0, Owner: "acme", TargetID: 1}
+	err := p.Prepare(context.Background(), l)
+	if err == nil || !strings.Contains(err.Error(), "prepare tool cache") {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if !removed.Load() {
+		t.Fatal("test did not reach the failure after ContainerRemove")
+	}
+	p.Abandon(context.Background(), l)
+	s := p.slots[0]
+	if s.Status == statusReady {
+		t.Fatalf("Abandon marked the slot ready after its daemon was removed: %+v", s.SlotState)
+	}
+	if s.Status != statusError || s.dirty {
+		t.Fatalf("failure after remove must keep the slot in error (volumes kept), got %+v dirty=%v", s.SlotState, s.dirty)
+	}
+	if _, ok := p.Acquire(context.Background(), "acme", 1, false); ok {
+		t.Fatal("a slot whose daemon is missing must not be acquired")
 	}
 }

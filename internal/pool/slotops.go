@@ -64,28 +64,24 @@ func (d dockerSlotOps) wipe(ctx context.Context, slot int, toolVol string) error
 	if err := d.p.resetSlot(ctx, slot); err != nil {
 		return err
 	}
-	if toolVol != "" {
-		if err := d.p.ensureVolume(ctx, toolVol); err != nil {
-			return err
-		}
-	}
 	d.p.setSlotToolVol(slot, toolVol)
+	// ensureSlot prepares toolVol and mounts it under volMu.RLock, so a
+	// concurrent reclaim cannot remove it between its chown and its mount.
 	return d.p.ensureSlot(ctx, slot)
 }
 
 func (d dockerSlotOps) syncToolVol(ctx context.Context, slot int, toolVol string) error {
 	p := d.p
-	if toolVol != "" {
-		if err := p.ensureVolume(ctx, toolVol); err != nil {
-			return err
-		}
-	}
 	name := slotName(slot)
 	info, err := p.cli.ContainerInspect(ctx, name)
 	switch {
 	case cerrdefs.IsNotFound(err):
 		p.setSlotToolVol(slot, toolVol)
-		return p.ensureSlot(ctx, slot)
+		if err := p.ensureSlot(ctx, slot); err != nil {
+			p.toolCachePrepareFailed(slot, err)
+			return err
+		}
+		return nil
 	case err != nil:
 		return fmt.Errorf("inspect dind: %w", err)
 	}
@@ -98,7 +94,22 @@ func (d dockerSlotOps) syncToolVol(ctx context.Context, slot int, toolVol string
 		return fmt.Errorf("remove outdated dind: %w", err)
 	}
 	p.setSlotToolVol(slot, toolVol)
-	return p.ensureSlot(ctx, slot)
+	if err := p.ensureSlot(ctx, slot); err != nil {
+		// The old daemon is already gone: never leave the slot marked ready
+		// with a missing or stopped daemon. Keep its volumes (not dirty) so
+		// the retry loop can start the new daemon.
+		p.toolCachePrepareFailed(slot, err)
+		return err
+	}
+	return nil
+}
+
+// toolCachePrepareFailed takes the slot out of the ready pool when its
+// daemon could not be created after syncToolVol inspected or removed the
+// previous one. The slot's volumes are kept; its error status makes the
+// retry loop start it again instead of Abandon marking it ready.
+func (p *Pool) toolCachePrepareFailed(slot int, err error) {
+	p.setStatus(slot, statusError, "prepare tool cache: "+err.Error())
 }
 
 func (d dockerSlotOps) recreate(ctx context.Context, slot int) error {
