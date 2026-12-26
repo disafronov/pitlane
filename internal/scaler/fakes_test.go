@@ -220,6 +220,12 @@ func (f *fakePool) EnsureFreeDisk(context.Context) {
 	f.mu.Unlock()
 }
 
+func (f *fakePool) diskChecks() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.freeDisks
+}
+
 func (f *fakePool) snapshot() fakePool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -545,7 +551,7 @@ type fakeTickers struct {
 
 func newFakeTickers() *fakeTickers {
 	f := &fakeTickers{ch: map[time.Duration]chan time.Time{}}
-	for _, d := range []time.Duration{reconcileInterval, housekeepingInterval, timeoutCheckInterval, orphanInterval} {
+	for _, d := range []time.Duration{reconcileInterval, housekeepingInterval, timeoutCheckInterval, orphanInterval, diskCheckInterval} {
 		f.ch[d] = make(chan time.Time)
 	}
 	return f

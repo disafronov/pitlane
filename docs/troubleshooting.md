@@ -83,8 +83,11 @@ Make sure you did not override `DOCKER_HOST` in the workflow. Service ports are
 reachable on `localhost`.
 
 **Disk fills up.**
-Lower **Build cache kept per slot**, or reduce the number of slots. To reset a
-slot's cache entirely: `docker rm -f pitlane-slot-N && docker volume rm pitlane-slot-N-docker`, then restart Pitlane.
+Lower **Build cache kept per slot**, or reduce the number of slots. Volumes of
+retired slots beyond the new slot count are reclaimed when the disk is low (keep
+**Minimum free disk space** above 0). To reset a slot's cache entirely:
+`docker rm -f pitlane-slot-N && docker volume rm pitlane-slot-N-docker`, then
+restart Pitlane.
 
 **The runner version is too old.**
 GitHub refuses runners that are too old. Upgrade Pitlane: each release pins a

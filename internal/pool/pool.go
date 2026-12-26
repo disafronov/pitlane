@@ -137,7 +137,9 @@ type Pool struct {
 	cache           CacheBroker      // guarded by mu: actions cache server, nil when not serving
 	cachePort       int              // guarded by mu
 
-	pruneMu       sync.Mutex   // one disk reclaim at a time
+	pruneMu       sync.Mutex   // guards pruneRun and pruneAgain
+	pruneRun      bool         // guarded by pruneMu: a disk reclaim is running
+	pruneAgain    bool         // guarded by pruneMu: another check was requested while running
 	volMu         sync.RWMutex // cache volume removal (write) vs runner creation (read)
 	cacheLimitsMu sync.Mutex   // serializes applyCacheLimits
 	fwdMu         sync.Mutex   // cache forwarder creation

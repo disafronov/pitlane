@@ -26,6 +26,11 @@ const (
 	housekeepingInterval = time.Hour
 	// timeoutCheckInterval is short: the check reads memory only.
 	timeoutCheckInterval = 10 * time.Second
+	// diskCheckInterval runs the low-disk reclaim while jobs are in
+	// progress: a job that pulls images can fill the disk before it ends, so
+	// checking only after a job is too late. A check costs one statfs unless
+	// the free space is below the minimum.
+	diskCheckInterval = 30 * time.Second
 )
 
 // Manager runs one listener per target.
@@ -129,6 +134,8 @@ func enabledTargets(targets []store.Target) (map[int64]store.Target, bool) {
 
 // loop runs the manager's periodic work until ctx ends.
 func (m *Manager) loop(ctx context.Context) {
+	// The disk may already be low when Pitlane starts, before any job ends.
+	go m.pool.EnsureFreeDisk(ctx)
 	tick, stop := m.ticker(reconcileInterval)
 	defer stop()
 	clean, stop := m.ticker(housekeepingInterval)
@@ -136,6 +143,8 @@ func (m *Manager) loop(ctx context.Context) {
 	timeouts, stop := m.ticker(timeoutCheckInterval)
 	defer stop()
 	orphans, stop := m.ticker(orphanInterval)
+	defer stop()
+	disk, stop := m.ticker(diskCheckInterval)
 	defer stop()
 	for {
 		select {
@@ -152,6 +161,8 @@ func (m *Manager) loop(ctx context.Context) {
 			m.enforceTimeouts()
 		case <-orphans:
 			go m.cleanupOrphansAll()
+		case <-disk:
+			go m.pool.EnsureFreeDisk(ctx)
 		}
 	}
 }

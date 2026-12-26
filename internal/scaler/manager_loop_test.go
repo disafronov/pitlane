@@ -39,7 +39,8 @@ func TestStartFailures(t *testing.T) {
 
 // The loop reconciles on the pool's release signal and every tick, enforces
 // the job time limit, prunes old data and checks strict mode and orphans
-// on their own ticks, until its context ends.
+// on their own ticks, and checks the disk at start and periodically while
+// jobs run, until its context ends.
 func TestLoopRunsPeriodicWork(t *testing.T) {
 	h := newHarness(t, store.Target{Kind: "org", Owner: "acme", Enabled: true, MaxRunners: 4, MaxJobMinutes: 1}, 4)
 	tk := newFakeTickers()
@@ -68,6 +69,12 @@ func TestLoopRunsPeriodicWork(t *testing.T) {
 		h.m.loop(ctx)
 		close(done)
 	}()
+
+	// The disk is checked once at start, then on every disk tick, even with
+	// jobs running (nothing has exited here).
+	waitFor(t, "initial disk check", func() bool { return h.p.diskChecks() == 1 })
+	tk.fire(diskCheckInterval)
+	waitFor(t, "periodic disk check", func() bool { return h.p.diskChecks() == 2 })
 
 	// A reconcile tick starts the runner the demand asks for.
 	h.setDemand(1)
