@@ -237,7 +237,10 @@ func (r *reclaim) evictActionsCache() bool {
 
 // removeCacheVolumes removes the per-owner cache volumes no container uses,
 // largest first. No runner may be created meanwhile (StartRunner holds the
-// read side of volMu), so "unused" stays true.
+// read side of volMu), so "unused" stays true. A per-owner tool cache volume
+// mounted by an idle slot daemon counts as in use and is kept: the tradeoff
+// is that its owner's warm toolchains are not evicted under disk pressure
+// while that slot keeps the mount.
 func (r *reclaim) removeCacheVolumes(ctx context.Context) {
 	r.p.volMu.Lock()
 	defer r.p.volMu.Unlock()
@@ -258,7 +261,9 @@ func (r *reclaim) removeCacheVolumes(ctx context.Context) {
 }
 
 // prunableVolumes returns the per-owner cache volumes no container uses,
-// largest first.
+// largest first. Slot daemons mount their tool cache volume even when idle,
+// so Docker reports it in use and this pass preserves it (see
+// removeCacheVolumes).
 func prunableVolumes(vols []volInfo) []volInfo {
 	var out []volInfo
 	for _, v := range vols {

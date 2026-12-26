@@ -262,7 +262,9 @@ func (p *Pool) Abandon(ctx context.Context, l Lease) {
 	p.unreserveLocked(l.Slot)
 	s, ok := p.slots[l.Slot]
 	retire, dirty := ok && s.retire, ok && s.dirty
+	status := ""
 	if ok {
+		status = s.Status
 		s.wiping = false
 	}
 	p.mu.Unlock()
@@ -271,6 +273,10 @@ func (p *Pool) Abandon(ctx context.Context, l Lease) {
 		p.removeRetired(ctx, l.Slot)
 	case dirty:
 		p.setStatus(l.Slot, statusError, "slot must be rebuilt before reuse")
+	case ok && status != statusReady && status != statusBusy:
+		// A failed Prepare already took the slot out of service (for example
+		// after syncToolVol removed its daemon): leave it for the retry loop
+		// instead of marking a missing or stopped daemon ready.
 	default:
 		p.setStatus(l.Slot, statusReady, "")
 	}
