@@ -633,6 +633,14 @@ func TestReclaimDiskReclaimsIdleToolCacheSafely(t *testing.T) {
 			},
 		},
 		{
+			name: "pending owner-change wipe has an active lease",
+			setup: func(p *Pool) {
+				p.slots[0].toolVol = idleVol
+				p.slots[2].wiping = true
+			},
+			users: []toolCacheMountUser{{Volume: idleVol, Slot: 0, Daemon: true}},
+		},
+		{
 			name: "unmanaged container uses the volume",
 			setup: func(p *Pool) {
 				p.slots[0].toolVol = idleVol

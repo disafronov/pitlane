@@ -201,6 +201,13 @@ func (p *Pool) claimIdleToolMount(vol string, users []toolCacheMountUser) ([]int
 		return nil, false
 	}
 	for i, s := range p.slots {
+		if s.wiping {
+			// An owner-change Prepare holds an active/reserved lease whose
+			// target owner is not recorded on the slot until the wipe
+			// succeeds. Preserve idle tool caches until the wipe completes
+			// rather than risk evicting the volume that pending lease needs.
+			return nil, false
+		}
 		if seen[i] || p.idleSlotLocked(i, s) {
 			continue
 		}
