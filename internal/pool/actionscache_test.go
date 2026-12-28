@@ -258,6 +258,20 @@ func TestReclaimDiskEvictsActionsCache(t *testing.T) {
 	}
 }
 
+func TestReclaimDiskEvictsActionsCacheForInodes(t *testing.T) {
+	p := newTestPool("owner")
+	b := newBroker()
+	b.stored = 10 * gib
+	f := newFake(p, 50*gib) // bytes are fine, inodes are exhausted
+	f.total = 100 * gib
+	f.inodesTotal, f.inodesFree = 100, 0
+	p.SetCache(&diskBroker{fakeBroker: b, f: f}, 8091)
+	p.reclaimDisk(context.Background(), 20*gib, f)
+	if b.stored >= 10*gib {
+		t.Fatalf("inode exhaustion did not evict an actions cache entry: stored=%d", b.stored)
+	}
+}
+
 // diskBroker frees its evictions on the fake disk.
 type diskBroker struct {
 	*fakeBroker

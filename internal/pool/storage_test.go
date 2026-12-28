@@ -214,6 +214,65 @@ func TestDiskStatsRetriesDockerInfoAfterStartupFailure(t *testing.T) {
 	}
 }
 
+func TestDiskPathInContainerMapsParentMount(t *testing.T) {
+	p := newTestPool("owner")
+	p.env = testHost(t)
+	p.cfg.StateFile = "/data/slots.json"
+	write(t, p.env.dockerEnv, "")
+	p.env.hostname = func() (string, error) { return "abc", nil }
+	f := &fakeDiskStats{space: DiskStats{TotalBytes: 100, FreeBytes: 40}}
+	p.env.statfs = f.statfs
+	newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /info": reply(map[string]any{"DockerRootDir": "/var/lib/docker"}),
+		"GET /containers/abc/json": reply(map[string]any{"Id": "abc", "Mounts": []map[string]any{
+			{"Type": "bind", "Source": "/var/lib", "Destination": "/host-var-lib"},
+		}}),
+	})
+	if _, err := p.DiskStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.paths(); len(got) != 1 || got[0] != "/host-var-lib/docker" {
+		t.Fatalf("measured %v, want /host-var-lib/docker", got)
+	}
+}
+
+func TestDiskStatsRAMFullThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   DiskStats
+		full bool
+	}{
+		{"95 percent used is full", DiskStats{TotalBytes: 100, FreeBytes: 5}, true},
+		{"below threshold is healthy", DiskStats{TotalBytes: 100, FreeBytes: 6}, false},
+		{"no free inodes is full", DiskStats{TotalBytes: 100, FreeBytes: 50, TotalInodes: 10, FreeInodes: 0}, true},
+		{"unknown inodes are ignored", DiskStats{TotalBytes: 100, FreeBytes: 50}, false},
+		{"unknown capacity is not full", DiskStats{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.st.ramFull(); got != tc.full {
+				t.Fatalf("ramFull(%+v) = %v, want %v", tc.st, got, tc.full)
+			}
+		})
+	}
+}
+
+func TestAdmitUnknownBackingStoreAllows(t *testing.T) {
+	p := newTestPool("owner", SlotState{Index: 0, Status: statusReady})
+	p.env = testHost(t)
+	p.cfg.MinFreeDiskGB = 20
+	f := &fakeDiskStats{}
+	p.env.statfs = f.statfs
+	newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /info": replyStatus(http.StatusInternalServerError),
+	})
+	if _, reason := p.Admit(context.Background(), Request{Owner: "o", TargetID: 1}); reason != "" {
+		t.Fatalf("unknown backing store blocked a job: %q", reason)
+	}
+	if got := f.paths(); len(got) != 0 {
+		t.Fatalf("measured a fallback path: %v", got)
+	}
+}
+
 func TestParseRAMUsage(t *testing.T) {
 	u, err := parseRAMUsage(ramOutput(100, 40, 1000, 250))
 	if err != nil || u.TotalBytes != 100 || u.FreeBytes != 40 || u.TotalInodes != 1000 || u.FreeInodes != 250 {

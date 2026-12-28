@@ -274,7 +274,11 @@ func (r *reclaim) evictActionsCache() bool {
 		return true
 	}
 	before := r.space.FreeBytes
-	if b.Evict(r.minFree-r.space.FreeBytes) > 0 {
+	need := r.minFree - r.space.FreeBytes
+	if r.space.inodesExhausted() && need <= 0 {
+		need = 1 // evict at least the least recently used entry to free inodes
+	}
+	if b.Evict(need) > 0 {
 		return r.measure("actions cache entries", before)
 	}
 	return true

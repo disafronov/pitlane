@@ -24,6 +24,10 @@ import (
 // RAM-disk slot waits when its own tmpfs is full. Measured unknown storage is
 // never treated as pressure, healthy independent stores are not blocked by a
 // low one, and running jobs are never stopped.
+//
+// This gates new slot allocations only: an idle warm runner already holds a
+// lease (MinRunners), so a job GitHub assigns to it later does not pass Admit
+// again, exactly like memory admission.
 
 // Wait reasons: why Admit refused a job (label values of
 // pitlane_jobs_waiting).

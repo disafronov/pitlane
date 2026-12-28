@@ -153,13 +153,31 @@ Before starting a new runner, Pitlane checks the store its slot would use:
   and a low host disk does not block a healthy RAM slot either. A full RAM
   slot does not block a healthy disk-backed slot.
 
+Admission applies when Pitlane allocates a slot for a new runner. An
+already-started idle **warm runner** (`Warm runners` / `MinRunners`) already
+holds a lease: if GitHub later assigns it a job while disk pressure exists,
+that job starts on the warm runner without another disk check (the same model
+as memory admission). Set **Warm runners** to 0 on hosts where disk can become
+exhausted between job starts; running jobs are never stopped.
+
+If Docker's data filesystem cannot be resolved (Docker info has no usable
+`DockerRootDir`, the path is not visible, and no mount in Pitlane's container
+maps to it), disk telemetry is unknown: disk-backed admission does not block
+(fail-open), maintenance does not prune, and `/metrics` omits the host disk
+bytes/inodes gauges. This is intentional instead of measuring an unrelated
+filesystem; the dashboard's host disk meter falls back to its legacy
+`/var/lib/docker`-or-data-directory measurement in that case. Bind-mounted
+data directories outside `DockerRootDir` and remote Docker daemons are the
+typical cases where this unknown state occurs.
+
 Running jobs are never stopped by disk pressure, and no capacity or threshold
 is changed automatically. Disk maintenance reclaims idle caches (see
 **Minimum free disk space** in [Configuration](configuration.md)), and waiting
 jobs start automatically on a later reconcile once their store has room again.
-Bytes and inodes are both checked. The host filesystem's bytes and inodes are
-exposed in `/metrics` and on the dashboard; the RAM disk figures are only used
-for admission (the slot's post-job cleanup reports its use).
+Bytes and inodes are both checked. The host filesystem's bytes are exposed in
+`/metrics` and on the dashboard, and its inodes in `/metrics` when reported;
+the RAM disk figures are only used for admission (the slot's post-job cleanup
+reports its use).
 
 ### Slots reserved for strict jobs
 
