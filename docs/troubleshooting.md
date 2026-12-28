@@ -108,3 +108,8 @@ GitHub-hosted runners.
 
 **Windows or macOS jobs.** Pitlane only provides Linux runners; keep
 `windows-latest` / `macos-latest` jobs on GitHub-hosted runners.
+
+**The Docker Hub mirror fills the disk.** `pitlane-mirror-data` has no size
+limit and is not part of low-disk cache pruning. Inspect it and run the
+quiesced garbage-collection or volume-reset procedure in [Docker Hub
+mirror](mirror.md).

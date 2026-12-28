@@ -95,7 +95,7 @@ export default defineConfig({
     logo: '/logo.svg',
     siteTitle: 'pitlane',
     nav: [
-      { text: 'Guide', link: '/getting-started', activeMatch: '^/(getting-started|configuration|how-it-works|security|releases|troubleshooting|faq|support|e2e|ci)' },
+      { text: 'Guide', link: '/getting-started', activeMatch: '^/(getting-started|configuration|mirror|how-it-works|security|releases|troubleshooting|faq|support|e2e|ci)' },
       { text: 'Design notes', link: '/design/actions-cache', activeMatch: '^/design/' },
       { text: 'Brand', link: '/brand' },
       { text: 'Releases', link: `${repo}/releases` },
@@ -110,6 +110,7 @@ export default defineConfig({
         items: [
           { text: 'Getting started', link: '/getting-started' },
           { text: 'Configuration', link: '/configuration' },
+          { text: 'Docker Hub mirror', link: '/mirror' },
           { text: 'Releases tab', link: '/releases' },
           { text: 'How it works', link: '/how-it-works' },
           { text: 'Security', link: '/security' },
