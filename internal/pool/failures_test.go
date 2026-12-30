@@ -88,7 +88,9 @@ func TestEnsureMirrorFailures(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newTestPool("owner")
-			p.chowned[mirrorVolume] = name != "volume"
+			if name != "volume" {
+				markPrepared(p, mirrorVolume)
+			}
 			r := ok()
 			tc.mod(r)
 			newDockerAPI(t, p, r)

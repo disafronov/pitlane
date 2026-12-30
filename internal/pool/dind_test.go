@@ -39,10 +39,10 @@ func TestEnsureSlotCreatesMissingSlot(t *testing.T) {
 	ops := &fakeSlotOps{}
 	p.sops = ops
 	for _, v := range slotVolumes(0) {
-		p.chowned[v] = true // volumes already prepared
+		markPrepared(p, v) // volumes already prepared
 	}
 	var created struct{ Cmd []string }
-	api := newDockerAPI(t, p, map[string]http.HandlerFunc{
+	routes := map[string]http.HandlerFunc{
 		"GET /networks/pitlane-slot-0":        reply(map[string]string{"Id": "n0"}),
 		"GET /containers/pitlane-slot-0/json": replyStatus(http.StatusNotFound),
 		"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +52,11 @@ func TestEnsureSlotCreatesMissingSlot(t *testing.T) {
 			reply(map[string]string{"Id": "c0"})(w, r)
 		},
 		"POST /containers/pitlane-slot-0/start": replyStatus(http.StatusNoContent),
-	})
+	}
+	for _, v := range slotDiskVolumes(0, false) {
+		routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+	}
+	api := newDockerAPI(t, p, routes)
 	if err := p.ensureSlot(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}

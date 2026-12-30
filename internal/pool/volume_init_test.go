@@ -54,14 +54,14 @@ func TestEnsureVolumeWaitResult(t *testing.T) {
 			api := newDockerAPI(t, p, routes)
 			err := p.ensureVolume(context.Background(), "v")
 			if tc.prepared {
-				if err != nil || !p.chowned["v"] {
+				if err != nil || !prepared(p, "v") {
 					t.Fatalf("err %v chowned %v, want prepared", err, p.chowned["v"])
 				}
 			} else {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "prepare volume v") {
 					t.Fatalf("err %v, want prepare volume v and %q", err, tc.wantErr)
 				}
-				if p.chowned["v"] {
+				if prepared(p, "v") {
 					t.Fatal("failed initialization must not be memoized as prepared")
 				}
 			}
@@ -84,7 +84,7 @@ func TestEnsureVolumeCleansUpStartFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "prepare volume v") {
 		t.Fatalf("err %v", err)
 	}
-	if p.chowned["v"] {
+	if prepared(p, "v") {
 		t.Fatal("a volume whose init container did not start must not be marked prepared")
 	}
 	if !slices.Contains(api.called(), "DELETE /containers/init") {
@@ -112,13 +112,13 @@ func TestEnsureVolumeRetriesAfterFailure(t *testing.T) {
 	if err := p.ensureVolume(context.Background(), "v"); err == nil || !strings.Contains(err.Error(), "exit code 1") {
 		t.Fatalf("first ensureVolume: %v", err)
 	}
-	if p.chowned["v"] {
+	if prepared(p, "v") {
 		t.Fatal("a failed volume must stay unprepared")
 	}
 	if err := p.ensureVolume(context.Background(), "v"); err != nil {
 		t.Fatalf("retry ensureVolume: %v", err)
 	}
-	if !p.chowned["v"] {
+	if !prepared(p, "v") {
 		t.Fatal("a retried volume must be marked prepared after success")
 	}
 	calls := strings.Join(api.called(), ",")
@@ -193,7 +193,7 @@ func TestEnsureVolumeConcurrentSameVolume(t *testing.T) {
 			t.Fatalf("concurrent ensureVolume: %v", err)
 		}
 	}
-	if !p.chowned["v"] {
+	if !prepared(p, "v") {
 		t.Fatal("volume must be marked prepared")
 	}
 	mu.Lock()
@@ -271,7 +271,83 @@ func TestEnsureVolumeDifferentVolumesRunInParallel(t *testing.T) {
 	if err := <-aDone; err != nil {
 		t.Fatalf("volume a: %v", err)
 	}
-	if !p.chowned["a"] || !p.chowned["b"] {
+	if !prepared(p, "a") || !prepared(p, "b") {
 		t.Fatalf("volumes not prepared: a=%v b=%v", p.chowned["a"], p.chowned["b"])
+	}
+}
+
+// A volume recreated under the same name, even in the same Docker CreatedAt
+// second, gets a new identity token and must be prepared again instead of
+// trusting the prepared memo by name.
+func TestEnsureVolumeRecreatedIsPreparedAgain(t *testing.T) {
+	p := newTestPool("owner")
+	var mu sync.Mutex
+	token := "token-1"
+	var inits int
+	api := newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /volumes/v": func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			t := token
+			mu.Unlock()
+			reply(map[string]any{"Name": "v", "CreatedAt": "same-second", "Labels": map[string]string{LabelVolume: t}})(w, r)
+		},
+		"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			inits++
+			mu.Unlock()
+			reply(map[string]string{"Id": "init"})(w, r)
+		},
+		"POST /containers/init/start": replyStatus(http.StatusNoContent),
+		"POST /containers/init/wait":  reply(map[string]any{"StatusCode": 0}),
+		"DELETE /containers/init":     replyStatus(http.StatusNoContent),
+	})
+	if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
+		t.Fatalf("first ensureVolume: %v", err)
+	}
+	if err := p.ensureVolume(context.Background(), "v"); err != nil {
+		t.Fatalf("second ensureVolume: %v", err)
+	}
+	mu.Lock()
+	if inits != 1 {
+		t.Fatalf("an unchanged volume ran init %d times, want once: %v", inits, api.called())
+	}
+	token = "token-2"
+	mu.Unlock()
+	if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
+		t.Fatalf("recreated volume: %v", err)
+	}
+	mu.Lock()
+	got := inits
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("a recreated volume ran init %d times, want twice: %v", got, api.called())
+	}
+}
+
+// A stale prepared memo for a volume removed outside Pitlane creates the
+// labeled volume again instead of letting Docker auto-create it root-owned.
+func TestEnsureVolumeMissingWithStaleMemo(t *testing.T) {
+	p := newTestPool("owner")
+	p.chowned["v"] = "old-created"
+	var volumeCreates, inits int
+	api := newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /volumes/v": replyStatus(http.StatusNotFound),
+		"POST /volumes/create": func(w http.ResponseWriter, r *http.Request) {
+			volumeCreates++
+			reply(map[string]any{"Name": "v", "CreatedAt": "new-created"})(w, r)
+		},
+		"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
+			inits++
+			reply(map[string]string{"Id": "init"})(w, r)
+		},
+		"POST /containers/init/start": replyStatus(http.StatusNoContent),
+		"POST /containers/init/wait":  reply(map[string]any{"StatusCode": 0}),
+		"DELETE /containers/init":     replyStatus(http.StatusNoContent),
+	})
+	if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
+		t.Fatalf("ensureVolume: %v", err)
+	}
+	if volumeCreates != 1 || inits != 1 {
+		t.Fatalf("volume creates %d init containers %d, want 1 each: %v", volumeCreates, inits, api.called())
 	}
 }

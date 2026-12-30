@@ -42,6 +42,9 @@ func slotUpRoutes(routes map[string]http.HandlerFunc, i int) {
 	routes["GET /containers/"+name+"/json"] = reply(map[string]any{
 		"Id": "c", "Config": map[string]any{"Labels": map[string]string{LabelSpec: slotSpecVersion}}, "State": map[string]any{"Running": true},
 	})
+	for _, v := range slotVolumes(i) {
+		routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+	}
 }
 
 // slotPool is a pool whose slot volumes are already prepared and whose slot
@@ -51,9 +54,7 @@ func slotPool(n int, slots ...SlotState) (*Pool, *fakeSlotOps) {
 	ops := &fakeSlotOps{}
 	p.sops = ops
 	for i := range n {
-		for _, v := range slotVolumes(i) {
-			p.chowned[v] = true
-		}
+		markPrepared(p, slotVolumes(i)...)
 	}
 	return p, ops
 }

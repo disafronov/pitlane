@@ -66,14 +66,14 @@ func TestReleaseStrictVolumeFailure(t *testing.T) {
 	ops := &fakeSlotOps{removeErr: errors.New("volume in use")}
 	p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy, Owner: StrictOwner})
 	p.sops = ops
-	p.chowned["pitlane-strict-pitlane-a-cache"] = true
+	markPrepared(p, "pitlane-strict-pitlane-a-cache")
 	p.Release(context.Background(), Lease{Slot: 0, Owner: StrictOwner, Strict: true, Runner: "pitlane-a"})
 	s := p.slots[0]
 	if !s.dirty || s.Status != statusError {
 		t.Fatalf("slot %+v dirty=%v", s.SlotState, s.dirty)
 	}
 	// Both volumes are tried even when the first fails.
-	if len(ops.removed) != 2 || p.chowned["pitlane-strict-pitlane-a-cache"] {
+	if len(ops.removed) != 2 || prepared(p, "pitlane-strict-pitlane-a-cache") {
 		t.Fatalf("removed %v chowned %v", ops.removed, p.chowned)
 	}
 }

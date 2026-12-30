@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types"
@@ -82,12 +84,50 @@ func (p *Pool) ensureNetwork(ctx context.Context, name string, internal bool) er
 	return nil
 }
 
+// volumeToken makes each created volume's LabelVolume token unique within
+// the process; time.Now supplies uniqueness across restarts.
+var volumeToken atomic.Uint64
+
+// newVolumeLabels labels a managed volume with a unique incarnation token.
+func newVolumeLabels() map[string]string {
+	return map[string]string{
+		LabelManaged: "true",
+		LabelVolume:  fmt.Sprintf("%d-%d", time.Now().UnixNano(), volumeToken.Add(1)),
+	}
+}
+
+// managedVolume returns the named managed volume, creating it when missing.
+func (p *Pool) managedVolume(ctx context.Context, name string) (volume.Volume, error) {
+	v, err := p.cli.VolumeInspect(ctx, name)
+	if err == nil {
+		return v, nil
+	}
+	if !cerrdefs.IsNotFound(err) {
+		return volume.Volume{}, fmt.Errorf("inspect volume %s: %w", name, err)
+	}
+	created, err := p.cli.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: newVolumeLabels()})
+	if err != nil {
+		return volume.Volume{}, fmt.Errorf("create volume %s: %w", name, err)
+	}
+	return created, nil
+}
+
+// volumeIdentity identifies one incarnation of a named volume: volumes
+// created by Pitlane carry a unique token, while volumes from older versions
+// or other tools fall back to Docker's CreatedAt.
+func volumeIdentity(v volume.Volume) string {
+	if id := v.Labels[LabelVolume]; id != "" {
+		return id
+	}
+	return "created:" + v.CreatedAt
+}
+
 // createVolume creates a managed volume unless it exists.
 func (p *Pool) createVolume(ctx context.Context, name string) error {
 	if _, err := p.cli.VolumeInspect(ctx, name); err == nil {
 		return nil
 	}
-	if _, err := p.cli.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: map[string]string{LabelManaged: "true"}}); err != nil {
+	if _, err := p.cli.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: newVolumeLabels()}); err != nil {
 		return fmt.Errorf("create volume %s: %w", name, err)
 	}
 	return nil
@@ -100,13 +140,25 @@ type volumeInitCall struct {
 	err  error
 }
 
-// ensureVolume creates a volume and makes its root writable by the runner user.
+// ensureVolume creates a volume and makes its root writable by the runner
+// user. The prepared memo records the volume identity (CreatedAt) and is
+// checked on every call: a volume recreated under the same name must be
+// prepared again instead of being left root-owned.
 func (p *Pool) ensureVolume(ctx context.Context, name string) error {
-	p.mu.Lock()
-	if p.chowned[name] {
+	v, err := p.cli.VolumeInspect(ctx, name)
+	if err == nil {
+		id := volumeIdentity(v)
+		p.mu.Lock()
+		prepared, ok := p.chowned[name]
 		p.mu.Unlock()
-		return nil
+		if ok && prepared == id {
+			return nil
+		}
+	} else if !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("inspect volume %s: %w", name, err)
 	}
+
+	p.mu.Lock()
 	if p.volInit == nil {
 		p.volInit = map[string]*volumeInitCall{}
 	}
@@ -120,16 +172,18 @@ func (p *Pool) ensureVolume(ctx context.Context, name string) error {
 			return fmt.Errorf("prepare volume %s: %w", name, ctx.Err())
 		}
 	}
+	changed := false
+	if _, ok := p.chowned[name]; ok {
+		changed = true
+	}
 	call = &volumeInitCall{done: make(chan struct{})}
 	p.volInit[name] = call
 	p.mu.Unlock()
-
-	err := p.initVolume(ctx, name)
-	if err == nil {
-		p.mu.Lock()
-		p.chowned[name] = true
-		p.mu.Unlock()
+	if changed {
+		p.log.Info("volume missing or recreated, preparing it again", "volume", name)
 	}
+
+	err = p.initVolume(ctx, name)
 	call.err = err
 	p.mu.Lock()
 	if p.volInit[name] == call {
@@ -140,12 +194,15 @@ func (p *Pool) ensureVolume(ctx context.Context, name string) error {
 	return err
 }
 
-// initVolume creates the named volume if needed and chowns its root with a
-// checked init container. Callers serialize it per volume through ensureVolume.
+// initVolume creates the named volume if needed, chowns its root with a
+// checked init container and records the volume identity as prepared. Callers
+// serialize it per volume through ensureVolume.
 func (p *Pool) initVolume(ctx context.Context, name string) error {
-	if err := p.createVolume(ctx, name); err != nil {
+	v, err := p.managedVolume(ctx, name)
+	if err != nil {
 		return err
 	}
+	id := volumeIdentity(v)
 	cfg := p.Config()
 	c, err := p.cli.ContainerCreate(ctx, &container.Config{
 		Image: cfg.RunnerImage, User: "root", Entrypoint: []string{"chown", runnerUID, "/v"},
@@ -165,6 +222,9 @@ func (p *Pool) initVolume(ctx context.Context, name string) error {
 	if code != 0 {
 		return fmt.Errorf("prepare volume %s: chown failed (exit code %d)", name, code)
 	}
+	p.mu.Lock()
+	p.chowned[name] = id
+	p.mu.Unlock()
 	return nil
 }
 

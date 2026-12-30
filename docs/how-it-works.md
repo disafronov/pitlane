@@ -164,6 +164,12 @@ jobs take any slot, cheapest wipe first).
 | Docker Hub mirror | global | `pitlane-mirror-data` volume |
 | Downloaded actions | per slot (wiped when the slot changes owner) | `_work/_actions` in `pitlane-slot-N-work` |
 
+The toolchain and package cache volumes are prepared for the runner user
+(`1001:1001`). Before a runner starts, its container checks both mount roots as
+the effective runner user; if a volume was recreated outside Pitlane, Docker
+copy-up or a previous job changed a mount root, Pitlane restores the root
+ownership without touching cached content, then starts the runner.
+
 `docker build` with the default `docker` driver uses the slot daemon's own
 BuildKit, so its cache stays in the slot (up to the build cache size kept per
 slot). `docker/setup-buildx-action` creates a builder of the
