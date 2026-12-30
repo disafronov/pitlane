@@ -64,11 +64,6 @@ func (p *Pool) Prepare(ctx context.Context, l Lease) error {
 			return err
 		}
 	}
-	toolVol := toolVolForLease(p.Config(), l)
-	if err := p.ops().syncToolVol(ctx, l.Slot, toolVol); err != nil {
-		return fmt.Errorf("prepare tool cache: %w", err)
-	}
-	p.setSlotToolVol(l.Slot, toolVol)
 	if err := p.ensureExternals(ctx, l.Slot, p.Config().RunnerImage); err != nil {
 		return err
 	}
@@ -92,8 +87,7 @@ func (p *Pool) wipeForLease(ctx context.Context, l Lease) error {
 	}
 	p.wipes[reason]++
 	p.mu.Unlock()
-	toolVol := toolVolForLease(p.Config(), l)
-	if err := p.ops().wipe(ctx, l.Slot, toolVol); err != nil {
+	if err := p.ops().wipe(ctx, l.Slot); err != nil {
 		// Never hand out a slot that may still hold another owner's data.
 		p.log.Error("slot wipe failed, it will be rebuilt", "slot", l.Slot, "error", err)
 		p.wipeFailed(l.Slot, err)
@@ -101,7 +95,7 @@ func (p *Pool) wipeForLease(ctx context.Context, l Lease) error {
 	}
 	p.mu.Lock()
 	if s, ok := p.slots[l.Slot]; ok {
-		s.Owner, s.TargetID, s.wiping, s.toolVol = l.Owner, l.TargetID, false, toolVol
+		s.Owner, s.TargetID, s.wiping = l.Owner, l.TargetID, false
 	}
 	delete(p.externals, l.Slot) // re-copied from the image by Prepare
 	p.saveLocked()
@@ -153,7 +147,7 @@ func strictVolumes(runner string) (cache, tools string) {
 func (p *Pool) releaseStrict(ctx context.Context, l Lease) {
 	p.unreserve(l.Slot)
 	p.setStatus(l.Slot, statusCleaning, "")
-	err := p.ops().wipe(ctx, l.Slot, "")
+	err := p.ops().wipe(ctx, l.Slot)
 	if verr := p.removeStrictVolumes(ctx, l.Runner); err == nil {
 		err = verr
 	}
@@ -166,7 +160,7 @@ func (p *Pool) releaseStrict(ctx context.Context, l Lease) {
 	p.mu.Lock()
 	s := p.slots[l.Slot]
 	if s != nil {
-		s.Owner, s.TargetID, s.LastUsed, s.toolVol = "", 0, p.clock().Unix(), ""
+		s.Owner, s.TargetID, s.LastUsed = "", 0, p.clock().Unix()
 	}
 	delete(p.externals, l.Slot) // the privileged job could have altered it
 	p.saveLocked()
@@ -339,7 +333,7 @@ func (p *Pool) settle(ctx context.Context, i int, execErr error) {
 		return
 	case rewipe:
 		p.log.Info("wiping slot after its job to change its storage", "slot", i, "ram_disk_gb", p.Config().RAMDiskGB)
-		if err := p.ops().wipe(ctx, i, p.slotToolVol(i)); err != nil {
+		if err := p.ops().wipe(ctx, i); err != nil {
 			p.log.Error("storage change failed, the slot will be rebuilt", "slot", i, "error", err)
 			p.wipeFailed(i, err)
 			return
