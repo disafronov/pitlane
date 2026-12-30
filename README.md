@@ -140,7 +140,7 @@ from each project's own documentation in November 2026.
 | [runscaler](https://github.com/ysya/runscaler) | one Docker host, or Tart VMs on Apple Silicon | not needed | opt-in `actions/cache` receiver, optional shared volume | no (CLI) | Linux, macOS |
 | [GARM](https://github.com/cloudbase/garm) | a controller and a provider (LXD, Incus, Kubernetes, OpenStack, AWS, Azure, GCP…) | webhooks for pools, not needed for scale sets | depends on the provider and image | yes | depends on the provider |
 | [terraform-aws-github-runner](https://github.com/github-aws-runners/terraform-aws-github-runner) | your AWS account (EC2, Lambda) | GitHub webhook to API Gateway | nothing on ephemeral instances by default | no | Linux, Windows, macOS |
-| Hosted runners ([Blacksmith](https://www.blacksmith.sh/), [Depot](https://depot.dev/), [Namespace](https://namespace.so/), [Ubicloud](https://www.ubicloud.com/), [WarpBuild](https://www.warpbuild.com/)) or [RunsOn](https://runs-on.com/) in your AWS account | the provider's machines (RunsOn: your AWS) | not needed | provider features, e.g. Docker layer caching | the provider's dashboard | Linux, and Windows, macOS or ARM depending on the provider |
+| Hosted runners ([Blacksmith](https://www.blacksmith.sh/), [Depot](https://depot.dev/), [Namespace](https://namespace.so/), [Ubicloud](https://www.ubicloud.com/), [WarpBuild](https://www.warpbuild.com/), [Zipline](https://zipline.fast/)) or [RunsOn](https://runs-on.com/) in your AWS account | the provider's machines (RunsOn: your AWS) | not needed | provider features, e.g. Docker layer caching | the provider's dashboard | Linux, and Windows, macOS or ARM depending on the provider |
 
 Pick something else when:
 

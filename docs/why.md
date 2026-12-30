@@ -93,9 +93,11 @@ the caches.
 [Namespace](https://namespace.so/), [Ubicloud](https://www.ubicloud.com/) and
 [WarpBuild](https://www.warpbuild.com/) sell runners billed per minute, advertised
 as cheaper or faster than GitHub-hosted ones, with their own caching (Blacksmith,
-for one, keeps Docker layers on persistent disks billed per GB). You change
-`runs-on:` and own no hardware. [RunsOn](https://runs-on.com/) runs in your own
-AWS account, free for non-commercial use and licensed for commercial use.
+for one, keeps Docker layers on persistent disks billed per GB).
+[Zipline](https://zipline.fast/) sells hosted runners too, billed by the
+millisecond, on Linux x86-64 only. You change `runs-on:` and own no hardware.
+[RunsOn](https://runs-on.com/) runs in your own AWS account, free for
+non-commercial use and licensed for commercial use.
 
 **Pick a hosted service** if you do not want to own, patch and secure a machine,
 need Windows or macOS, or run untrusted code from forks. **Pick Pitlane** if you

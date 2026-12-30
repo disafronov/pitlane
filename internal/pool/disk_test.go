@@ -179,6 +179,62 @@ func TestReclaimDiskVolumesLargestUnusedFirst(t *testing.T) {
 
 // Volumes no job can use any more go before anything a job would have to pull
 // or build again, whatever the cache scope.
+// measuringDisk runs during while the volumes are measured.
+type measuringDisk struct {
+	*fakeDisk
+	during func()
+}
+
+func (f *measuringDisk) volumes(ctx context.Context) ([]volInfo, error) {
+	f.during()
+	return f.fakeDisk.volumes(ctx)
+}
+
+// On a slow disk, measuring the volumes took over 40 minutes. No job could
+// start or end meanwhile.
+func TestReclaimDiskMeasuresVolumesWithoutBlockingRunners(t *testing.T) {
+	p := newTestPool("owner")
+	f := newFake(p, 10*gib)
+	f.vols = []volInfo{{Name: "pitlane-cache-acme", Size: 5 * gib}}
+	f.freed["pitlane-cache-acme"] = 5 * gib
+	measured := false
+	p.reclaimDisk(context.Background(), 20*gib, &measuringDisk{f, func() {
+		measured = true
+		if !p.volMu.TryRLock() {
+			t.Error("runners are blocked while the volumes are measured")
+			return
+		}
+		p.volMu.RUnlock()
+	}})
+	if !measured {
+		t.Fatal("volumes not measured")
+	}
+	if got := strings.Join(f.calls, ","); got != "vol:pitlane-cache-acme" {
+		t.Fatalf("calls %s", got)
+	}
+}
+
+func TestReclaimDiskKeepsVolumesWhenSpaceWasFreedMeanwhile(t *testing.T) {
+	p := newTestPool("owner")
+	f := newFake(p, 10*gib)
+	f.vols = []volInfo{{Name: "pitlane-cache-acme", Size: 5 * gib}}
+	// Exactly the minimum is enough.
+	p.reclaimDisk(context.Background(), 20*gib, &measuringDisk{f, func() { f.free = 20 * gib }})
+	if len(f.calls) != 0 {
+		t.Fatalf("removed %v with enough space", f.calls)
+	}
+}
+
+func TestReclaimDiskKeepsVolumesWhenSpaceBecomesUnknownMeanwhile(t *testing.T) {
+	p := newTestPool("owner")
+	f := newFake(p, 10*gib)
+	f.vols = []volInfo{{Name: "pitlane-cache-acme", Size: 5 * gib}}
+	p.reclaimDisk(context.Background(), 20*gib, &measuringDisk{f, func() { f.freeErr = errors.New("statfs") }})
+	if len(f.calls) != 0 {
+		t.Fatalf("removed %v without knowing the free space", f.calls)
+	}
+}
+
 func TestReclaimDiskRemovesUnreachableVolumesFirst(t *testing.T) {
 	names := []string{
 		"pitlane-cache", "pitlane-cache.pnpm", "pitlane-toolcache",

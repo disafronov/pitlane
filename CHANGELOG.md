@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.4](https://github.com/TuroYT/pitlane/compare/v1.7.3...v1.7.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **pool:** let jobs start while cache volumes are measured ([c818b0a](https://github.com/TuroYT/pitlane/commit/c818b0aab9cf5ecb850ee4e6d888032f05431294))
+* **pool:** let jobs start while cache volumes are measured ([3ec9b41](https://github.com/TuroYT/pitlane/commit/3ec9b41c90f8bfb57f54093d7fe4cfa5d0ba5caa))
+
+
+### Documentation
+
+* add Zipline to the hosted runners ([cb12c51](https://github.com/TuroYT/pitlane/commit/cb12c518a4963233b89f3c16dce6c13c3cfefcc9))
+* add Zipline to the hosted runners ([27fa349](https://github.com/TuroYT/pitlane/commit/27fa3495b4f525f51e93aee438eb9042f04dd1ca))
+* Zipline in a sentence of its own, billed by the millisecond ([378efb6](https://github.com/TuroYT/pitlane/commit/378efb6fdf36e00fd4e536636a46c2165190fec1))
+
 ## [1.7.3](https://github.com/TuroYT/pitlane/compare/v1.7.2...v1.7.3) (2026-12-25)
 
 
