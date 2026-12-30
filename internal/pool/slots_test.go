@@ -141,6 +141,7 @@ func testRebuildEmptiesSlot(t *testing.T) {
 	routes["POST /containers/create"] = reply(map[string]string{"Id": "init"})
 	routes["POST /containers/init/start"] = replyStatus(http.StatusNoContent)
 	routes["POST /containers/init/wait"] = reply(map[string]int{"StatusCode": 0})
+	routes["DELETE /containers/init"] = replyStatus(http.StatusNoContent)
 	api := newDockerAPI(t, p, routes)
 	p.rebuildSlot(context.Background(), 0)
 	s := p.slots[0]

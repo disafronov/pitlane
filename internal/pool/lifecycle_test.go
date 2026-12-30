@@ -402,6 +402,7 @@ func TestDockerHelpers(t *testing.T) {
 			"POST /containers/create":     reply(map[string]string{"Id": "init"}),
 			"POST /containers/init/start": replyStatus(http.StatusNoContent),
 			"POST /containers/init/wait":  reply(map[string]int{"StatusCode": 0}),
+			"DELETE /containers/init":     replyStatus(http.StatusNoContent),
 		}
 		api := newDockerAPI(t, p, routes)
 		if err := p.ensureVolume(context.Background(), "v"); err != nil || !p.chowned["v"] {
@@ -416,7 +417,7 @@ func TestDockerHelpers(t *testing.T) {
 		for name, routes := range map[string]map[string]http.HandlerFunc{
 			"create volume":  {"GET /volumes/v": replyStatus(http.StatusNotFound), "POST /volumes/create": replyStatus(http.StatusInternalServerError)},
 			"prepare volume": {"GET /volumes/v": reply(map[string]string{"Name": "v"}), "POST /containers/create": replyStatus(http.StatusInternalServerError)},
-			"start":          {"GET /volumes/v": reply(map[string]string{"Name": "v"}), "POST /containers/create": reply(map[string]string{"Id": "init"}), "POST /containers/init/start": replyStatus(http.StatusInternalServerError)},
+			"start":          {"GET /volumes/v": reply(map[string]string{"Name": "v"}), "POST /containers/create": reply(map[string]string{"Id": "init"}), "POST /containers/init/start": replyStatus(http.StatusInternalServerError), "DELETE /containers/init": replyStatus(http.StatusNoContent)},
 		} {
 			p := newTestPool("owner")
 			newDockerAPI(t, p, routes)
@@ -430,12 +431,16 @@ func TestDockerHelpers(t *testing.T) {
 		newDockerAPI(t, p, map[string]http.HandlerFunc{
 			"POST /containers/ok/wait":  reply(map[string]int{"StatusCode": 7}),
 			"POST /containers/bad/wait": replyStatus(http.StatusInternalServerError),
+			"POST /containers/err/wait": reply(map[string]any{"StatusCode": 0, "Error": map[string]string{"Message": "boom"}}),
 		})
 		if got := p.Wait(context.Background(), "ok"); got != 7 {
 			t.Fatalf("exit code %d", got)
 		}
 		if got := p.Wait(context.Background(), "bad"); got != -1 {
 			t.Fatalf("a wait that fails reports -1, got %d", got)
+		}
+		if got := p.Wait(context.Background(), "err"); got != -1 {
+			t.Fatalf("a wait response with an error reports -1, got %d", got)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()

@@ -109,14 +109,15 @@ type Pool struct {
 	released chan struct{} // signalled (without blocking) when a slot frees up
 
 	mu        sync.Mutex
-	cfg       Config                // guarded by mu
-	slots     map[int]*slot         // guarded by mu
-	chowned   map[string]bool       // guarded by mu: volumes whose root is owned by the runner user
-	externals map[int]string        // guarded by mu: slot -> runner image ID copied into its externals volume
-	restored  map[int]persistedSlot // guarded by mu: persisted state, including slots not live
-	binfmt    map[string]string     // guarded by mu: binfmt_misc entries registered by Pitlane (name -> content)
-	qemuWant  bool                  // guarded by mu: QEMU should be (re)registered as soon as no job runs
-	qemuBusy  bool                  // guarded by mu: registration in progress, no slot is handed out
+	cfg       Config                     // guarded by mu
+	slots     map[int]*slot              // guarded by mu
+	chowned   map[string]bool            // guarded by mu: volumes whose root is owned by the runner user
+	volInit   map[string]*volumeInitCall // guarded by mu: in-flight ensureVolume calls by volume
+	externals map[int]string             // guarded by mu: slot -> runner image ID copied into its externals volume
+	restored  map[int]persistedSlot      // guarded by mu: persisted state, including slots not live
+	binfmt    map[string]string          // guarded by mu: binfmt_misc entries registered by Pitlane (name -> content)
+	qemuWant  bool                       // guarded by mu: QEMU should be (re)registered as soon as no job runs
+	qemuBusy  bool                       // guarded by mu: registration in progress, no slot is handed out
 	// runnerFallback is the runner image Start used because the wanted one
 	// (from) could not be pulled: Configure keeps it instead of the default.
 	runnerFallback struct{ from, to string } // guarded by mu
@@ -157,7 +158,7 @@ func New(cfg Config, log *slog.Logger) (*Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pool{cli: cli, log: log, cfg: cfg, slots: map[int]*slot{}, chowned: map[string]bool{}, externals: map[int]string{},
+	p := &Pool{cli: cli, log: log, cfg: cfg, slots: map[int]*slot{}, chowned: map[string]bool{}, volInit: map[string]*volumeInitCall{}, externals: map[int]string{},
 		restored: map[int]persistedSlot{}, released: make(chan struct{}, 1)}
 	p.loadState()
 	return p, nil

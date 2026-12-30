@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -92,14 +93,56 @@ func (p *Pool) createVolume(ctx context.Context, name string) error {
 	return nil
 }
 
+// volumeInitCall is an in-flight volume preparation shared by concurrent
+// ensureVolume callers for the same volume. err is set before done is closed.
+type volumeInitCall struct {
+	done chan struct{}
+	err  error
+}
+
 // ensureVolume creates a volume and makes its root writable by the runner user.
 func (p *Pool) ensureVolume(ctx context.Context, name string) error {
 	p.mu.Lock()
-	done := p.chowned[name]
-	p.mu.Unlock()
-	if done {
+	if p.chowned[name] {
+		p.mu.Unlock()
 		return nil
 	}
+	if p.volInit == nil {
+		p.volInit = map[string]*volumeInitCall{}
+	}
+	call := p.volInit[name]
+	if call != nil {
+		p.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return fmt.Errorf("prepare volume %s: %w", name, ctx.Err())
+		}
+	}
+	call = &volumeInitCall{done: make(chan struct{})}
+	p.volInit[name] = call
+	p.mu.Unlock()
+
+	err := p.initVolume(ctx, name)
+	if err == nil {
+		p.mu.Lock()
+		p.chowned[name] = true
+		p.mu.Unlock()
+	}
+	call.err = err
+	p.mu.Lock()
+	if p.volInit[name] == call {
+		delete(p.volInit, name)
+	}
+	p.mu.Unlock()
+	close(call.done)
+	return err
+}
+
+// initVolume creates the named volume if needed and chowns its root with a
+// checked init container. Callers serialize it per volume through ensureVolume.
+func (p *Pool) initVolume(ctx context.Context, name string) error {
 	if err := p.createVolume(ctx, name); err != nil {
 		return err
 	}
@@ -107,17 +150,21 @@ func (p *Pool) ensureVolume(ctx context.Context, name string) error {
 	c, err := p.cli.ContainerCreate(ctx, &container.Config{
 		Image: cfg.RunnerImage, User: "root", Entrypoint: []string{"chown", runnerUID, "/v"},
 		Labels: map[string]string{LabelManaged: "true", LabelRole: "init"},
-	}, &container.HostConfig{AutoRemove: true, Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/v"}}}, nil, nil, "")
+	}, &container.HostConfig{Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/v"}}}, nil, nil, "")
 	if err != nil {
 		return fmt.Errorf("prepare volume %s: %w", name, err)
 	}
+	defer p.Remove(context.WithoutCancel(ctx), c.ID)
 	if err := p.cli.ContainerStart(ctx, c.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("prepare volume %s: %w", name, err)
 	}
-	p.Wait(ctx, c.ID)
-	p.mu.Lock()
-	p.chowned[name] = true
-	p.mu.Unlock()
+	code, err := p.waitContainer(ctx, c.ID)
+	if err != nil {
+		return fmt.Errorf("prepare volume %s: wait: %w", name, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("prepare volume %s: chown failed (exit code %d)", name, code)
+	}
 	return nil
 }
 
@@ -136,20 +183,47 @@ func (p *Pool) DiskUsage(ctx context.Context) map[string]int64 {
 	return out
 }
 
-// Wait blocks until the container exits and returns its exit code.
-func (p *Pool) Wait(ctx context.Context, id string) int64 {
+// waitContainer waits for container id to stop and returns its exit code and
+// any wait error, including an error reported in the daemon's wait response.
+func (p *Pool) waitContainer(ctx context.Context, id string) (int64, error) {
 	statusCh, errCh := p.cli.ContainerWait(ctx, id, container.WaitConditionNotRunning)
 	select {
-	case st := <-statusCh:
-		return st.StatusCode
-	case err := <-errCh:
-		if err != nil && ctx.Err() == nil {
+	case st, ok := <-statusCh:
+		if !ok {
+			return -1, errors.New("wait status channel closed")
+		}
+		if st.Error != nil {
+			msg := st.Error.Message
+			if msg == "" {
+				msg = "container reported an error"
+			}
+			return st.StatusCode, errors.New(msg)
+		}
+		return st.StatusCode, nil
+	case err, ok := <-errCh:
+		if !ok {
+			return -1, errors.New("wait error channel closed")
+		}
+		if err == nil {
+			return -1, errors.New("wait failed without an error")
+		}
+		return -1, err
+	case <-ctx.Done():
+		return -1, ctx.Err()
+	}
+}
+
+// Wait blocks until the container exits and returns its exit code. It returns
+// -1 when the wait fails or the daemon reports an error.
+func (p *Pool) Wait(ctx context.Context, id string) int64 {
+	code, err := p.waitContainer(ctx, id)
+	if err != nil {
+		if ctx.Err() == nil {
 			p.log.Warn("wait for container", "container", id, "error", err)
 		}
 		return -1
-	case <-ctx.Done():
-		return -1
 	}
+	return code
 }
 
 // Remove deletes a container. A container already gone, or already being
