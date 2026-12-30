@@ -238,8 +238,6 @@ func (r *reclaim) evictActionsCache() bool {
 // removeCacheVolumes removes the per-owner cache volumes no container uses,
 // largest first. Measuring them takes minutes, or hours on a slow disk, so it
 // is done without volMu: runners start and jobs end meanwhile.
-// Idle slot daemons keep their owner's tool cache mounted, so Docker sees
-// it as in use and refuses to evict these warm toolchains.
 func (r *reclaim) removeCacheVolumes(ctx context.Context) {
 	vols, err := r.ops.volumes(ctx)
 	if err != nil {
@@ -276,8 +274,7 @@ func (r *reclaim) removeUnused(ctx context.Context, name string) bool {
 }
 
 // prunableVolumes returns the per-owner cache volumes no container uses,
-// largest first. A tool cache mounted by an idle slot daemon remains
-// in use and is not eligible for eviction.
+// largest first.
 func prunableVolumes(vols []volInfo) []volInfo {
 	var out []volInfo
 	for _, v := range vols {
