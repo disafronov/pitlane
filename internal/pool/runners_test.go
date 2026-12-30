@@ -3,6 +3,8 @@ package pool
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +25,7 @@ type fakeDocker struct {
 	create  func(w http.ResponseWriter, r *http.Request)
 	start   func(w http.ResponseWriter, r *http.Request)
 	remove  int // status returned by DELETE (0: 204)
+	inits   int
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,18 +35,47 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/volumes/"):
+		_ = json.NewEncoder(w).Encode(map[string]string{"Name": strings.TrimPrefix(path, "/volumes/")})
+	case r.Method == http.MethodPost && path == "/volumes/create":
+		_, _ = io.WriteString(w, `{"Name":"v"}`)
 	case r.Method == http.MethodPost && path == "/containers/create":
+		var created struct {
+			Labels map[string]string `json:"Labels"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&created)
+		if created.Labels[LabelRole] == "init" {
+			f.mu.Lock()
+			f.inits++
+			id := fmt.Sprintf("init%d", f.inits)
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": id})
+			return
+		}
 		if f.create != nil {
 			f.create(w, r)
 			return
 		}
 		_, _ = io.WriteString(w, `{"Id":"c1"}`)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/start"):
-		f.start(w, r)
+		if strings.Contains(path, "/init") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if f.start != nil {
+			f.start(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/wait"):
+		_, _ = io.WriteString(w, `{"StatusCode":0}`)
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
-		f.mu.Lock()
-		f.removed = append(f.removed, strings.TrimPrefix(path, "/containers/"))
-		f.mu.Unlock()
+		id := strings.TrimPrefix(path, "/containers/")
+		if !strings.HasPrefix(id, "init") {
+			f.mu.Lock()
+			f.removed = append(f.removed, id)
+			f.mu.Unlock()
+		}
 		if f.remove != 0 {
 			w.WriteHeader(f.remove)
 			_, _ = io.WriteString(w, `{"message":"boom"}`)

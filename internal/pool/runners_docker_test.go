@@ -180,12 +180,26 @@ func TestStartRunnerVolumeAndCacheEnv(t *testing.T) {
 			p.SetCache(b, 8091)
 			var created container.Config
 			newDockerAPI(t, p, map[string]http.HandlerFunc{
-				"GET /networks/pitlane-slot-0": tc.gateway,
+				"GET /networks/pitlane-slot-0":        tc.gateway,
+				"GET /volumes/pitlane-cache-acme":     reply(map[string]string{"Name": "pitlane-cache-acme"}),
+				"GET /volumes/pitlane-toolcache-acme": reply(map[string]string{"Name": "pitlane-toolcache-acme"}),
 				"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
-					_ = json.NewDecoder(r.Body).Decode(&created)
+					var body struct {
+						container.Config
+						Labels map[string]string `json:"Labels"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if body.Labels[LabelRole] == "init" {
+						reply(map[string]string{"Id": "init1"})(w, r)
+						return
+					}
+					created = body.Config
 					reply(map[string]string{"Id": "c1"})(w, r)
 				},
-				"POST /containers/c1/start": replyStatus(http.StatusNoContent),
+				"POST /containers/init1/start": replyStatus(http.StatusNoContent),
+				"POST /containers/init1/wait":  reply(map[string]int{"StatusCode": 0}),
+				"DELETE /containers/init1":     replyStatus(http.StatusNoContent),
+				"POST /containers/c1/start":    replyStatus(http.StatusNoContent),
 			})
 			id, err := p.StartRunner(context.Background(), spec)
 			if err != nil || id != "c1" {
