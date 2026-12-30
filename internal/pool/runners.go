@@ -83,6 +83,9 @@ func (p *Pool) StartRunner(ctx context.Context, spec RunnerSpec) (string, error)
 			return "", err
 		}
 	}
+	if err := p.ensureRunnerCaches(ctx, cfg, cacheVol, toolVol); err != nil {
+		return "", err
+	}
 	env := runnerEnv(cfg, spec)
 	if e := p.cacheEnv(ctx, cfg, spec); e != "" {
 		env = append(env, e)
@@ -152,12 +155,10 @@ func runnerContainer(cfg Config, spec RunnerSpec, env []string, cacheVol, toolVo
 		// Share the slot daemon's network namespace (like a Kubernetes pod):
 		// ports published by `services:` are reachable on localhost.
 		NetworkMode: container.NetworkMode("container:" + slotName(slotIdx)),
-		Mounts: []mount.Mount{
+		Mounts: append([]mount.Mount{
 			{Type: mount.TypeVolume, Source: slotWork(slotIdx), Target: workDir},
 			{Type: mount.TypeVolume, Source: slotExternals(slotIdx), Target: externalsDir, ReadOnly: true},
-			{Type: mount.TypeVolume, Source: toolVol, Target: runnerToolDir},
-			{Type: mount.TypeVolume, Source: cacheVol, Target: runnerCacheDir},
-		},
+		}, runnerCacheMounts(cacheVol, toolVol)...),
 		LogConfig: runnerLogConfig(),
 	}
 	if ramGB > 0 {
