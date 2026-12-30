@@ -29,8 +29,30 @@ const (
 // network and volumes exist, its container is created (or recreated when
 // outdated), started and answering. A slot whose storage (disk or RAM disk,
 // and its size) no longer matches the settings is wiped and recreated.
+//
+// The whole path holds the read side of volMu: the daemon mounts the slot's
+// tool cache volume, and a concurrent disk reclaim taking volMu for writing
+// could otherwise remove the volume after its chown but before its mount,
+// making Docker recreate it with default ownership. Callers must not hold
+// volMu already.
 func (p *Pool) ensureSlot(ctx context.Context, i int) error {
+	p.volMu.RLock()
+	defer p.volMu.RUnlock()
+	return p.ensureSlotLocked(ctx, i)
+}
+
+// ensureSlotLocked is ensureSlot with volMu.RLock held by the caller. It
+// prepares the slot's tool cache volume before inspecting or creating its
+// container (including restored slots, whose toolVol comes from persisted
+// state). Do not reacquire volMu.RLock here: a waiting writer would deadlock
+// a recursive read lock.
+func (p *Pool) ensureSlotLocked(ctx context.Context, i int) error {
 	cfg := p.Config()
+	if toolVol := p.slotToolVol(i); toolVol != "" {
+		if err := p.ensureVolume(ctx, toolVol); err != nil {
+			return err
+		}
+	}
 	if err := p.ensureSlotResources(ctx, cfg, i); err != nil {
 		return err
 	}
@@ -164,7 +186,8 @@ func dindSpec(cfg Config, i int, toolVol string) (*container.Config, *container.
 // marked: Release replaces it once the job is done. Otherwise it is replaced
 // now. A plain upgrade keeps its volumes (and cache); a storage change wipes
 // the slot, so that no data of a previous owner survives in the volumes of
-// the storage left behind. labels are the current container's.
+// the storage left behind. labels are the current container's. Callers hold
+// volMu.RLock (ensureSlotLocked).
 func (p *Pool) upgradeDind(ctx context.Context, i int, labels map[string]string, wipe bool) error {
 	name := slotName(i)
 	if p.slotHasRunner(ctx, i) {
@@ -184,13 +207,13 @@ func (p *Pool) upgradeDind(ctx context.Context, i int, labels map[string]string,
 		if err := p.resetSlot(ctx, i); err != nil {
 			return err
 		}
-		return p.ensureSlot(ctx, i)
+		return p.ensureSlotLocked(ctx, i)
 	}
 	p.log.Info("recreating slot with the current definition", "slot", i)
 	if err := p.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true}); err != nil {
 		return fmt.Errorf("remove outdated dind: %w", err)
 	}
-	return p.ensureSlot(ctx, i)
+	return p.ensureSlotLocked(ctx, i)
 }
 
 // startDind starts a stopped (or just created) slot container and waits for
