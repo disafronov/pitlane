@@ -67,7 +67,7 @@ func TestDockerSlotOpsWipe(t *testing.T) {
 	p, _ := slotPool(1, SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
 	routes := map[string]http.HandlerFunc{"DELETE /containers/pitlane-slot-0": replyStatus(http.StatusInternalServerError)}
 	newDockerAPI(t, p, routes)
-	if err := (dockerSlotOps{p}).wipe(context.Background(), 0); err == nil || !p.slots[0].dirty || p.slots[0].Owner != "acme" {
+	if err := (dockerSlotOps{p}).wipe(context.Background(), 0, ""); err == nil || !p.slots[0].dirty || p.slots[0].Owner != "acme" {
 		t.Fatalf("a wipe that cannot remove the daemon must fail and leave the slot dirty: %v", err)
 	}
 }

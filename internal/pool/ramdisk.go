@@ -221,7 +221,7 @@ func (p *Pool) applyRAMDisk(ctx context.Context) {
 func (p *Pool) rewipeIdle(ctx context.Context, i int) {
 	for range 3 {
 		p.log.Info("wiping idle slot to change its storage", "slot", i, "ram_disk_gb", p.Config().RAMDiskGB)
-		if err := p.ops().wipe(ctx, i); err != nil {
+		if err := p.ops().wipe(ctx, i, p.slotToolVol(i)); err != nil {
 			p.log.Error("storage change failed, the slot will be rebuilt", "slot", i, "error", err)
 			p.wipeFailed(i, err)
 			return

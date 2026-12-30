@@ -93,7 +93,7 @@ func (p *Pool) ensureRAMDisk(ctx context.Context, cfg Config, i int) error {
 
 // createDind creates the slot container (not started).
 func (p *Pool) createDind(ctx context.Context, cfg Config, i int) error {
-	cc, hc, nc := dindSpec(cfg, i)
+	cc, hc, nc := dindSpec(cfg, i, p.slotToolVol(i))
 	if _, err := p.cli.ContainerCreate(ctx, cc, hc, nc, nil, slotName(i)); err != nil {
 		return fmt.Errorf("create dind: %w", err)
 	}
@@ -104,7 +104,7 @@ func (p *Pool) createDind(ctx context.Context, cfg Config, i int) error {
 // bumping slotSpecVersion, so that existing slots are recreated. The RAM
 // disk has its own label (LabelRAMDisk): turning it on or off, or resizing
 // it, wipes the slot instead (see upgradeDind).
-func dindSpec(cfg Config, i int) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
+func dindSpec(cfg Config, i int, toolVol string) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
 	name := slotName(i)
 	cmd := []string{"--host=" + dindAddr, "--host=unix:///var/run/docker.sock", "--tls=false",
 		"--max-concurrent-downloads=" + strconv.Itoa(maxConcurrentDownloads)}
@@ -112,6 +112,9 @@ func dindSpec(cfg Config, i int) (*container.Config, *container.HostConfig, *net
 		cmd = append(cmd, "--registry-mirror="+mirrorURL)
 	}
 	labels := map[string]string{LabelManaged: "true", LabelRole: "dind", LabelSlot: strconv.Itoa(i), LabelSpec: slotSpecVersion}
+	if toolVol != "" {
+		labels[LabelToolVol] = toolVol
+	}
 	cc := &container.Config{
 		Image: cfg.DindImage,
 		// Skip dockerd-entrypoint.sh: it would add its own TCP listener on
@@ -144,6 +147,12 @@ func dindSpec(cfg Config, i int) (*container.Config, *container.HostConfig, *net
 			{Type: mount.TypeVolume, Source: slotRAM(i), Target: ramDir},
 			{Type: mount.TypeVolume, Source: slotExternals(i), Target: externalsDir, ReadOnly: true},
 		}
+	}
+	if toolVol != "" {
+		// The runner bind-mounts /opt/hostedtoolcache into job containers at
+		// /__t; the slot daemon resolves that source path, so it must be the
+		// runner's tool cache volume here too.
+		hc.Mounts = append(hc.Mounts, mount.Mount{Type: mount.TypeVolume, Source: toolVol, Target: runnerToolDir})
 	}
 	hc.Memory = cfg.slotMemoryBytes(cfg.RAMDiskGB)
 	nc := &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{slotNetwork(i): {Aliases: []string{name}}}}

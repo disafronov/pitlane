@@ -41,8 +41,10 @@ const (
 	dindAddr = "tcp://127.0.0.1:2375"
 	// Bumped whenever the slot container definition changes: older slots are
 	// recreated (their volumes, hence their cache, are kept).
-	slotSpecVersion = "5"
+	slotSpecVersion = "6"
 	LabelSpec       = "dev.pitlane.spec"
+	// LabelToolVol records the tool cache volume mounted into a slot daemon.
+	LabelToolVol = "dev.pitlane.toolvol"
 )
 
 // Slot statuses (SlotState.Status).
@@ -87,6 +89,10 @@ type slot struct {
 	// ramGB is the RAM disk size of the slot's current container (0: on
 	// disk). Its runners mount the same storage.
 	ramGB int
+	// toolVol is the tool cache volume mounted into the slot daemon at
+	// /opt/hostedtoolcache, so a job container's bind mount to /__t resolves
+	// to the runner's tool cache ("" when there is none).
+	toolVol string
 	// dirty marks a slot that may still hold another owner's data (a wipe or
 	// rebuild failed). It is never handed out; the retry loop rebuilds it.
 	dirty bool

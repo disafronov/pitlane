@@ -15,8 +15,13 @@ type slotOps interface {
 	exec(ctx context.Context, container, script string) (string, int, error)
 	auditBinfmt(ctx context.Context)
 	// wipe deletes the slot container and its volumes from the host side
-	// and recreates them empty.
-	wipe(ctx context.Context, slot int) error
+	// and recreates them empty with toolVol mounted as its tool cache ("":
+	// none).
+	wipe(ctx context.Context, slot int, toolVol string) error
+	// syncToolVol makes the slot daemon mount toolVol at the runner's tool
+	// cache path, recreating its container if needed without touching its
+	// volumes.
+	syncToolVol(ctx context.Context, slot int, toolVol string) error
 	// removeVolume deletes a Docker volume (nil when it does not exist).
 	removeVolume(ctx context.Context, name string) error
 	// recreate replaces the slot container (its volumes are kept).
@@ -55,11 +60,45 @@ func (d dockerSlotOps) removeVolume(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d dockerSlotOps) wipe(ctx context.Context, slot int) error {
+func (d dockerSlotOps) wipe(ctx context.Context, slot int, toolVol string) error {
 	if err := d.p.resetSlot(ctx, slot); err != nil {
 		return err
 	}
+	if toolVol != "" {
+		if err := d.p.ensureVolume(ctx, toolVol); err != nil {
+			return err
+		}
+	}
+	d.p.setSlotToolVol(slot, toolVol)
 	return d.p.ensureSlot(ctx, slot)
+}
+
+func (d dockerSlotOps) syncToolVol(ctx context.Context, slot int, toolVol string) error {
+	p := d.p
+	if toolVol != "" {
+		if err := p.ensureVolume(ctx, toolVol); err != nil {
+			return err
+		}
+	}
+	name := slotName(slot)
+	info, err := p.cli.ContainerInspect(ctx, name)
+	switch {
+	case cerrdefs.IsNotFound(err):
+		p.setSlotToolVol(slot, toolVol)
+		return p.ensureSlot(ctx, slot)
+	case err != nil:
+		return fmt.Errorf("inspect dind: %w", err)
+	}
+	if info.Config != nil && info.Config.Labels[LabelToolVol] == toolVol {
+		p.setSlotToolVol(slot, toolVol)
+		return nil
+	}
+	p.log.Info("recreating slot to mount its tool cache", "slot", slot, "volume", toolVol)
+	if err := p.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true}); err != nil {
+		return fmt.Errorf("remove outdated dind: %w", err)
+	}
+	p.setSlotToolVol(slot, toolVol)
+	return p.ensureSlot(ctx, slot)
 }
 
 func (d dockerSlotOps) recreate(ctx context.Context, slot int) error {

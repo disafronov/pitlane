@@ -239,7 +239,10 @@ func (p *Pool) restoredSlotLocked(i int) *slot {
 		// used).
 		st = persistedSlot{Owner: UnknownOwner}
 	}
-	return &slot{SlotState: SlotState{Index: i, Status: statusStarting, Since: p.clock().Unix(), Owner: st.Owner, TargetID: st.TargetID, LastUsed: st.LastUsed}}
+	return &slot{
+		SlotState: SlotState{Index: i, Status: statusStarting, Since: p.clock().Unix(), Owner: st.Owner, TargetID: st.TargetID, LastUsed: st.LastUsed},
+		toolVol:   slotToolVolFor(p.cfg, st.Owner, ""),
+	}
 }
 
 func slotName(i int) string    { return fmt.Sprintf("pitlane-slot-%d", i) }
@@ -348,7 +351,7 @@ func (p *Pool) resetSlot(ctx context.Context, i int) error {
 	}
 	p.mu.Lock()
 	if s, ok := p.slots[i]; ok {
-		s.Owner, s.TargetID, s.dirty = "", 0, false
+		s.Owner, s.TargetID, s.dirty, s.toolVol = "", 0, false, ""
 	}
 	for _, v := range slotVolumes(i) {
 		delete(p.chowned, v)
