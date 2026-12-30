@@ -18,6 +18,8 @@ type fakeSlotOps struct {
 	scripts []string
 	code    int
 	err     error
+	codes   map[string]int   // per-script exit code override
+	errs    map[string]error // per-script error override
 	wipes   int
 	wipeErr error
 	removed []string
@@ -49,7 +51,14 @@ func (f *fakeSlotOps) exec(_ context.Context, _, script string) (string, int, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.scripts = append(f.scripts, script)
-	return f.outputs[script], f.code, f.err
+	code, err := f.code, f.err
+	if c, ok := f.codes[script]; ok {
+		code = c
+	}
+	if e, ok := f.errs[script]; ok {
+		err = e
+	}
+	return f.outputs[script], code, err
 }
 
 func (f *fakeSlotOps) auditBinfmt(context.Context) {}
