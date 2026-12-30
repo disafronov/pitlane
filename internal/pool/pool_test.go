@@ -8,13 +8,29 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/docker/docker/api/types/volume"
 )
+
+// prepared reports whether ensureVolume marked the named volume prepared.
+func prepared(p *Pool, name string) bool {
+	_, ok := p.chowned[name]
+	return ok
+}
+
+// markPrepared seeds ensureVolume's prepared memo for a test volume without
+// running an init container. The test fakes report an empty CreatedAt.
+func markPrepared(p *Pool, names ...string) {
+	for _, name := range names {
+		p.chowned[name] = volumeIdentity(volume.Volume{})
+	}
+}
 
 // newTestPool builds a pool without Docker: Acquire only touches Docker when
 // a slot must be wiped, which Prepare does (not tested here).
 func newTestPool(scope string, slots ...SlotState) *Pool {
 	p := &Pool{log: slog.New(slog.NewTextHandler(io.Discard, nil)), slots: map[int]*slot{}, externals: map[int]string{},
-		chowned: map[string]bool{}, restored: map[int]persistedSlot{}, released: make(chan struct{}, 1)}
+		chowned: map[string]string{}, restored: map[int]persistedSlot{}, released: make(chan struct{}, 1)}
 	p.cfg = Config{CacheScope: scope}
 	p.cfg.defaults()
 	for _, s := range slots {

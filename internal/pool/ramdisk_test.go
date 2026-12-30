@@ -342,11 +342,15 @@ var runningDiskSlot = reply(map[string]any{"Id": "c", "Config": map[string]any{"
 func TestEnsureSlotStorageChangeBusy(t *testing.T) {
 	p, _ := slotPool(1, SlotState{Index: 0, Status: statusBusy, Owner: "acme"})
 	p.cfg.RAMDiskGB = 2
-	api := newDockerAPI(t, p, map[string]http.HandlerFunc{
+	routes := map[string]http.HandlerFunc{
 		"GET /networks/pitlane-slot-0":        reply(map[string]string{"Id": "n"}),
 		"GET /containers/pitlane-slot-0/json": runningDiskSlot,
 		"GET /containers/json":                reply([]map[string]string{{"Id": "r"}}),
-	})
+	}
+	for _, v := range slotDiskVolumes(0, true) {
+		routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+	}
+	api := newDockerAPI(t, p, routes)
 	if err := p.ensureSlot(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}

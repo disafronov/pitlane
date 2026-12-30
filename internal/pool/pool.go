@@ -30,6 +30,9 @@ const (
 	// (absent for organization targets), so an adopted runner keeps the same
 	// actions cache restriction.
 	LabelRepo = "dev.pitlane.repo"
+	// LabelVolume holds a unique token for one volume incarnation: Docker's
+	// CreatedAt is only second-precise, so a same-second replacement needs it.
+	LabelVolume = "dev.pitlane.volume"
 
 	mirrorName    = "pitlane-mirror"
 	mirrorVolume  = "pitlane-mirror-data"
@@ -111,7 +114,7 @@ type Pool struct {
 	mu        sync.Mutex
 	cfg       Config                     // guarded by mu
 	slots     map[int]*slot              // guarded by mu
-	chowned   map[string]bool            // guarded by mu: volumes whose root is owned by the runner user
+	chowned   map[string]string          // guarded by mu: volume name -> identity whose root is owned by the runner user
 	volInit   map[string]*volumeInitCall // guarded by mu: in-flight ensureVolume calls by volume
 	externals map[int]string             // guarded by mu: slot -> runner image ID copied into its externals volume
 	restored  map[int]persistedSlot      // guarded by mu: persisted state, including slots not live
@@ -158,7 +161,7 @@ func New(cfg Config, log *slog.Logger) (*Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pool{cli: cli, log: log, cfg: cfg, slots: map[int]*slot{}, chowned: map[string]bool{}, volInit: map[string]*volumeInitCall{}, externals: map[int]string{},
+	p := &Pool{cli: cli, log: log, cfg: cfg, slots: map[int]*slot{}, chowned: map[string]string{}, volInit: map[string]*volumeInitCall{}, externals: map[int]string{},
 		restored: map[int]persistedSlot{}, released: make(chan struct{}, 1)}
 	p.loadState()
 	return p, nil

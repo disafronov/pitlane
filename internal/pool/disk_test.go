@@ -153,7 +153,7 @@ func TestReclaimDiskNeverTouchesBusyDirtyOrRetiringSlots(t *testing.T) {
 
 func TestReclaimDiskVolumesLargestUnusedFirst(t *testing.T) {
 	p := newTestPool("owner")
-	p.chowned["pitlane-cache-big"] = true
+	markPrepared(p, "pitlane-cache-big")
 	f := newFake(p, 1*gib)
 	f.vols = []volInfo{
 		{Name: "pitlane-cache-used", Size: 90 * gib, InUse: true},
@@ -172,7 +172,7 @@ func TestReclaimDiskVolumesLargestUnusedFirst(t *testing.T) {
 	if strings.Join(f.calls, ",") != strings.Join(want, ",") {
 		t.Fatalf("calls %v, want %v", f.calls, want)
 	}
-	if p.chowned["pitlane-cache-big"] {
+	if prepared(p, "pitlane-cache-big") {
 		t.Fatal("removed volume still marked as prepared: it would be recreated root-owned")
 	}
 }
@@ -267,7 +267,7 @@ func TestReclaimDiskRemovesUnreachableVolumesFirst(t *testing.T) {
 // refuses to remove does not stop the run.
 func TestReclaimDiskUnreachableStopsOrGoesOn(t *testing.T) {
 	p := newTestPool("shared", SlotState{Index: 0, Status: "ready"})
-	p.chowned["pitlane-cache-b"] = true
+	markPrepared(p, "pitlane-cache-b")
 	f := &volFailDisk{fakeDisk: newFake(p, 10*gib), fail: map[string]bool{"pitlane-cache-a": true}}
 	f.vols = []volInfo{{Name: "pitlane-cache-a"}, {Name: "pitlane-cache-b"}, {Name: "pitlane-cache-c"}}
 	f.freed["pitlane-cache-b"] = 10 * gib // exactly the minimum
@@ -275,7 +275,7 @@ func TestReclaimDiskUnreachableStopsOrGoesOn(t *testing.T) {
 	if got := strings.Join(f.calls, ","); got != "vol:pitlane-cache-a,vol:pitlane-cache-b" {
 		t.Fatalf("calls %v", f.calls)
 	}
-	if p.chowned["pitlane-cache-b"] {
+	if prepared(p, "pitlane-cache-b") {
 		t.Fatal("removed volume still marked as prepared")
 	}
 }

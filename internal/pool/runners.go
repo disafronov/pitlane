@@ -71,6 +71,25 @@ const (
 	runnerToolDir  = "/opt/hostedtoolcache"
 )
 
+// runnerEntrypointScript verifies the cache mount roots as the runner user at
+// the paths the runner actually uses, then starts run.sh. A volume recreated
+// outside Pitlane, Docker copy-up on a custom runner image, or a previous job
+// can leave a mount root owned by another user after initialization; checking
+// here sees the final mounts without an extra container. sudo restores the
+// root owner to the effective runner UID only when a root is not usable.
+const runnerEntrypointScript = `set -e
+check() { test -r "$1" && test -w "$1" && test -x "$1"; }
+uid=$(id -u)
+gid=$(id -g)
+for dir in ` + runnerToolDir + ` ` + runnerCacheDir + `; do
+	if ! check "$dir"; then
+		sudo -n chown "$uid:$gid" "$dir"
+		chmod u+rwx "$dir"
+		check "$dir"
+	fi
+done
+exec "$1"`
+
 // StartRunner creates and starts an ephemeral runner container in a slot.
 func (p *Pool) StartRunner(ctx context.Context, spec RunnerSpec) (string, error) {
 	// Cache volumes must not be pruned between their creation and their use.
@@ -82,9 +101,6 @@ func (p *Pool) StartRunner(ctx context.Context, spec RunnerSpec) (string, error)
 		if err := p.ensureVolume(ctx, v); err != nil {
 			return "", err
 		}
-	}
-	if err := p.ensureRunnerCaches(ctx, cfg, cacheVol, toolVol); err != nil {
-		return "", err
 	}
 	env := runnerEnv(cfg, spec)
 	if e := p.cacheEnv(ctx, cfg, spec); e != "" {
@@ -142,8 +158,11 @@ func runnerContainer(cfg Config, spec RunnerSpec, env []string, cacheVol, toolVo
 	cc := &container.Config{
 		Image: cfg.RunnerImage,
 		User:  "runner",
-		Cmd:   []string{"/home/runner/run.sh"},
-		Env:   env,
+		// Verify the cache mount roots as the runner user just before run.sh:
+		// the init container only proves ownership at prepare time, while
+		// volume recreation, Docker copy-up and jobs with sudo can change it.
+		Cmd: []string{"/bin/bash", "-c", runnerEntrypointScript, "pitlane-runner-entrypoint", "/home/runner/run.sh"},
+		Env: env,
 		Labels: map[string]string{
 			LabelManaged: "true", LabelRole: "runner", LabelSlot: strconv.Itoa(slotIdx),
 			LabelTarget: strconv.FormatInt(spec.TargetID, 10), LabelRunner: spec.Name, LabelOwner: spec.Owner,
@@ -155,10 +174,12 @@ func runnerContainer(cfg Config, spec RunnerSpec, env []string, cacheVol, toolVo
 		// Share the slot daemon's network namespace (like a Kubernetes pod):
 		// ports published by `services:` are reachable on localhost.
 		NetworkMode: container.NetworkMode("container:" + slotName(slotIdx)),
-		Mounts: append([]mount.Mount{
+		Mounts: []mount.Mount{
 			{Type: mount.TypeVolume, Source: slotWork(slotIdx), Target: workDir},
 			{Type: mount.TypeVolume, Source: slotExternals(slotIdx), Target: externalsDir, ReadOnly: true},
-		}, runnerCacheMounts(cacheVol, toolVol)...),
+			{Type: mount.TypeVolume, Source: toolVol, Target: runnerToolDir},
+			{Type: mount.TypeVolume, Source: cacheVol, Target: runnerCacheDir},
+		},
 		LogConfig: runnerLogConfig(),
 	}
 	if ramGB > 0 {

@@ -3,12 +3,11 @@ package pool
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +24,6 @@ type fakeDocker struct {
 	create  func(w http.ResponseWriter, r *http.Request)
 	start   func(w http.ResponseWriter, r *http.Request)
 	remove  int // status returned by DELETE (0: 204)
-	inits   int
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -36,46 +34,19 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/volumes/"):
-		_ = json.NewEncoder(w).Encode(map[string]string{"Name": strings.TrimPrefix(path, "/volumes/")})
-	case r.Method == http.MethodPost && path == "/volumes/create":
-		_, _ = io.WriteString(w, `{"Name":"v"}`)
+		_, _ = io.WriteString(w, `{"Name":"`+strings.TrimPrefix(path, "/volumes/")+`"}`)
 	case r.Method == http.MethodPost && path == "/containers/create":
-		var created struct {
-			Labels map[string]string `json:"Labels"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&created)
-		if created.Labels[LabelRole] == "init" {
-			f.mu.Lock()
-			f.inits++
-			id := fmt.Sprintf("init%d", f.inits)
-			f.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]string{"Id": id})
-			return
-		}
 		if f.create != nil {
 			f.create(w, r)
 			return
 		}
 		_, _ = io.WriteString(w, `{"Id":"c1"}`)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/start"):
-		if strings.Contains(path, "/init") {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if f.start != nil {
-			f.start(w, r)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case r.Method == http.MethodPost && strings.HasSuffix(path, "/wait"):
-		_, _ = io.WriteString(w, `{"StatusCode":0}`)
+		f.start(w, r)
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
-		id := strings.TrimPrefix(path, "/containers/")
-		if !strings.HasPrefix(id, "init") {
-			f.mu.Lock()
-			f.removed = append(f.removed, id)
-			f.mu.Unlock()
-		}
+		f.mu.Lock()
+		f.removed = append(f.removed, strings.TrimPrefix(path, "/containers/"))
+		f.mu.Unlock()
 		if f.remove != 0 {
 			w.WriteHeader(f.remove)
 			_, _ = io.WriteString(w, `{"message":"boom"}`)
@@ -105,9 +76,7 @@ func dockerPool(t *testing.T, f *fakeDocker) (*Pool, *bytes.Buffer) {
 	p := newTestPool("owner", SlotState{Index: 0, Status: "busy"})
 	var logs bytes.Buffer
 	p.cli, p.log = cli, slog.New(slog.NewTextHandler(&logs, nil))
-	for _, v := range []string{"pitlane-cache-acme", "pitlane-toolcache-acme"} {
-		p.chowned[v] = true // no volume preparation
-	}
+	markPrepared(p, "pitlane-cache-acme", "pitlane-toolcache-acme") // no volume preparation
 	return p, &logs
 }
 
@@ -211,6 +180,15 @@ func TestRunnerContainerSpec(t *testing.T) {
 	}
 	if string(hc.NetworkMode) != "container:pitlane-slot-2" || hc.Memory != 1024<<20 || hc.CPUShares != 512 || len(hc.Mounts) != 4 {
 		t.Fatalf("host config: %+v", hc)
+	}
+	if len(cc.Entrypoint) != 0 ||
+		!slices.Equal(cc.Cmd, []string{"/bin/bash", "-c", runnerEntrypointScript, "pitlane-runner-entrypoint", "/home/runner/run.sh"}) {
+		t.Fatalf("runner entrypoint %q cmd %q", cc.Entrypoint, cc.Cmd)
+	}
+	for _, want := range []string{runnerToolDir, runnerCacheDir, `sudo -n chown`, "chmod u+rwx", `exec "$1"`} {
+		if !strings.Contains(runnerEntrypointScript, want) {
+			t.Fatalf("runner entrypoint script lacks %q:\n%s", want, runnerEntrypointScript)
+		}
 	}
 	spec.Lease.Strict = true
 	if c, tl := runnerVolumes(cfg.CacheScope, spec); c != "pitlane-strict-pitlane-r1-cache" || tl != "pitlane-strict-pitlane-r1-tools" {

@@ -195,6 +195,9 @@ func TestEnsureSlotVariants(t *testing.T) {
 			"GET /containers/pitlane-slot-0/json":   reply(map[string]any{"Id": "c", "Config": map[string]any{"Labels": map[string]string{LabelSpec: slotSpecVersion}}, "State": map[string]any{"Running": false}}),
 			"POST /containers/pitlane-slot-0/start": replyStatus(http.StatusNoContent),
 		}
+		for _, v := range slotDiskVolumes(0, false) {
+			routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+		}
 		newDockerAPI(t, p, routes)
 		if err := p.ensureSlot(context.Background(), 0); err != nil || len(ops.scripts) != 2 {
 			t.Fatalf("err %v scripts %q", err, ops.scripts)
@@ -207,6 +210,9 @@ func TestEnsureSlotVariants(t *testing.T) {
 			"GET /containers/pitlane-slot-0/json":   reply(map[string]any{"Id": "c", "Config": map[string]any{"Labels": map[string]string{LabelSpec: slotSpecVersion}}, "State": map[string]any{"Running": false}}),
 			"POST /containers/pitlane-slot-0/start": replyStatus(http.StatusInternalServerError),
 		}
+		for _, v := range slotDiskVolumes(0, false) {
+			routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+		}
 		newDockerAPI(t, p, routes)
 		if err := p.ensureSlot(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "start dind") {
 			t.Fatalf("err %v", err)
@@ -214,21 +220,29 @@ func TestEnsureSlotVariants(t *testing.T) {
 	})
 	t.Run("inspect fails", func(t *testing.T) {
 		p, _ := slotPool(1, SlotState{Index: 0, Status: statusStarting})
-		newDockerAPI(t, p, map[string]http.HandlerFunc{
+		routes := map[string]http.HandlerFunc{
 			"GET /networks/pitlane-slot-0":        reply(map[string]string{"Id": "n"}),
 			"GET /containers/pitlane-slot-0/json": replyStatus(http.StatusInternalServerError),
-		})
+		}
+		for _, v := range slotDiskVolumes(0, false) {
+			routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+		}
+		newDockerAPI(t, p, routes)
 		if err := p.ensureSlot(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "inspect dind") {
 			t.Fatalf("err %v", err)
 		}
 	})
 	t.Run("create fails", func(t *testing.T) {
 		p, _ := slotPool(1, SlotState{Index: 0, Status: statusStarting})
-		newDockerAPI(t, p, map[string]http.HandlerFunc{
+		routes := map[string]http.HandlerFunc{
 			"GET /networks/pitlane-slot-0":        reply(map[string]string{"Id": "n"}),
 			"GET /containers/pitlane-slot-0/json": replyStatus(http.StatusNotFound),
 			"POST /containers/create":             replyStatus(http.StatusInternalServerError),
-		})
+		}
+		for _, v := range slotDiskVolumes(0, false) {
+			routes["GET /volumes/"+v] = reply(map[string]string{"Name": v})
+		}
+		newDockerAPI(t, p, routes)
 		if err := p.ensureSlot(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "create dind") {
 			t.Fatalf("err %v", err)
 		}
@@ -396,21 +410,37 @@ func TestDockerHelpers(t *testing.T) {
 	})
 	t.Run("ensureVolume", func(t *testing.T) {
 		p := newTestPool("owner")
+		exists := false
 		routes := map[string]http.HandlerFunc{
-			"GET /volumes/v":              replyStatus(http.StatusNotFound),
-			"POST /volumes/create":        reply(map[string]string{"Name": "v"}),
+			"GET /volumes/v": func(w http.ResponseWriter, r *http.Request) {
+				if exists {
+					reply(map[string]string{"Name": "v"})(w, r)
+					return
+				}
+				replyStatus(http.StatusNotFound)(w, r)
+			},
+			"POST /volumes/create": func(w http.ResponseWriter, r *http.Request) {
+				exists = true
+				reply(map[string]string{"Name": "v"})(w, r)
+			},
 			"POST /containers/create":     reply(map[string]string{"Id": "init"}),
 			"POST /containers/init/start": replyStatus(http.StatusNoContent),
 			"POST /containers/init/wait":  reply(map[string]int{"StatusCode": 0}),
 			"DELETE /containers/init":     replyStatus(http.StatusNoContent),
 		}
 		api := newDockerAPI(t, p, routes)
-		if err := p.ensureVolume(context.Background(), "v"); err != nil || !p.chowned["v"] {
+		if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
 			t.Fatalf("err %v chowned %v", err, p.chowned["v"])
 		}
-		n := len(api.called())
-		if err := p.ensureVolume(context.Background(), "v"); err != nil || len(api.called()) != n {
-			t.Fatal("a prepared volume is not prepared again")
+		creates := strings.Count(strings.Join(api.called(), ","), "POST /containers/create")
+		if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
+			t.Fatalf("prepared volume: %v", err)
+		}
+		if got := strings.Count(strings.Join(api.called(), ","), "POST /containers/create"); got != creates {
+			t.Fatalf("a prepared volume ran init again: %v", api.called())
+		}
+		if got := strings.Count(strings.Join(api.called(), ","), "GET /volumes/v"); got != 3 {
+			t.Fatalf("the prepared volume identity was not checked on every call: %v", api.called())
 		}
 	})
 	t.Run("ensureVolume failures", func(t *testing.T) {
@@ -421,7 +451,7 @@ func TestDockerHelpers(t *testing.T) {
 		} {
 			p := newTestPool("owner")
 			newDockerAPI(t, p, routes)
-			if err := p.ensureVolume(context.Background(), "v"); err == nil || p.chowned["v"] {
+			if err := p.ensureVolume(context.Background(), "v"); err == nil || prepared(p, "v") {
 				t.Fatalf("%s: err %v chowned %v: a volume that could not be prepared must not be marked prepared", name, err, p.chowned["v"])
 			}
 		}
@@ -470,7 +500,7 @@ func TestEnsureMirror(t *testing.T) {
 			"POST /containers/init/wait":            reply(map[string]int{"StatusCode": 0}),
 			"POST /containers/pitlane-mirror/start": replyStatus(http.StatusNoContent),
 		})
-		p.chowned[mirrorVolume] = true
+		markPrepared(p, mirrorVolume)
 		if err := p.ensureMirror(context.Background(), cfg); err != nil {
 			t.Fatal(err)
 		}
@@ -484,9 +514,10 @@ func TestEnsureMirror(t *testing.T) {
 			"GET /networks/pitlane-mirror":         reply(map[string]string{"Id": "n"}),
 			"GET /containers/pitlane-mirror/json":  replyStatus(http.StatusNotFound),
 			"GET /images/" + mirrorImage + "/json": reply(map[string]string{"Id": "x"}),
+			"GET /volumes/" + mirrorVolume:         reply(map[string]string{"Name": mirrorVolume}),
 			"POST /containers/create":              replyStatus(http.StatusInternalServerError),
 		})
-		p.chowned[mirrorVolume] = true
+		markPrepared(p, mirrorVolume)
 		if err := p.ensureMirror(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "registry mirror") {
 			t.Fatalf("err %v", err)
 		}

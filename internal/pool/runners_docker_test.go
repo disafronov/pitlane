@@ -175,7 +175,7 @@ func TestStartRunnerVolumeAndCacheEnv(t *testing.T) {
 			p := newTestPool("owner", SlotState{Index: 0, Status: statusBusy})
 			p.env = testHost(t)
 			p.cfg.ActionsCache = true
-			p.chowned["pitlane-cache-acme"], p.chowned["pitlane-toolcache-acme"] = true, true
+			markPrepared(p, "pitlane-cache-acme", "pitlane-toolcache-acme")
 			b := newBroker()
 			p.SetCache(b, 8091)
 			var created container.Config
@@ -184,22 +184,10 @@ func TestStartRunnerVolumeAndCacheEnv(t *testing.T) {
 				"GET /volumes/pitlane-cache-acme":     reply(map[string]string{"Name": "pitlane-cache-acme"}),
 				"GET /volumes/pitlane-toolcache-acme": reply(map[string]string{"Name": "pitlane-toolcache-acme"}),
 				"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
-					var body struct {
-						container.Config
-						Labels map[string]string `json:"Labels"`
-					}
-					_ = json.NewDecoder(r.Body).Decode(&body)
-					if body.Labels[LabelRole] == "init" {
-						reply(map[string]string{"Id": "init1"})(w, r)
-						return
-					}
-					created = body.Config
+					_ = json.NewDecoder(r.Body).Decode(&created)
 					reply(map[string]string{"Id": "c1"})(w, r)
 				},
-				"POST /containers/init1/start": replyStatus(http.StatusNoContent),
-				"POST /containers/init1/wait":  reply(map[string]int{"StatusCode": 0}),
-				"DELETE /containers/init1":     replyStatus(http.StatusNoContent),
-				"POST /containers/c1/start":    replyStatus(http.StatusNoContent),
+				"POST /containers/c1/start": replyStatus(http.StatusNoContent),
 			})
 			id, err := p.StartRunner(context.Background(), spec)
 			if err != nil || id != "c1" {
