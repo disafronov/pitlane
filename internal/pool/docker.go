@@ -141,9 +141,11 @@ type volumeInitCall struct {
 }
 
 // ensureVolume creates a volume and makes its root writable by the runner
-// user. The prepared memo records the volume identity (CreatedAt) and is
-// checked on every call: a volume recreated under the same name must be
-// prepared again instead of being left root-owned.
+// user. The prepared memo records the volume identity and is checked on every
+// call: a volume recreated under the same name must be prepared again instead
+// of being left root-owned. An external replacement racing the runner start
+// cannot be excluded atomically; the runner startup check still restores mount
+// ownership, while the replacement's labels remain whatever its creator set.
 func (p *Pool) ensureVolume(ctx context.Context, name string) error {
 	v, err := p.cli.VolumeInspect(ctx, name)
 	if err == nil {

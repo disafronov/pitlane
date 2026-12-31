@@ -71,24 +71,45 @@ const (
 	runnerToolDir  = "/opt/hostedtoolcache"
 )
 
-// runnerEntrypointScript verifies the cache mount roots as the runner user at
-// the paths the runner actually uses, then starts run.sh. A volume recreated
-// outside Pitlane, Docker copy-up on a custom runner image, or a previous job
-// can leave a mount root owned by another user after initialization; checking
-// here sees the final mounts without an extra container. sudo restores the
-// root owner to the effective runner UID only when a root is not usable.
-const runnerEntrypointScript = `set -e
+// runnerEntrypoint builds the command that checks the cache mount roots as
+// the effective runner user at the final runner paths before run.sh starts.
+// A volume recreated outside Pitlane, Docker copy-up on a custom runner image,
+// or a previous job can leave a mount root owned by another user after
+// initialization; checking here sees the final mounts without an extra
+// container. Only an unusable root is repaired, through the runner image's
+// passwordless sudo when available, with diagnostics carrying path, effective
+// UID/GID and stat mode (never secrets).
+func runnerEntrypoint(toolDir, cacheDir string) string {
+	return `set -e
 check() { test -r "$1" && test -w "$1" && test -x "$1"; }
+describe() {
+	if [ ! -e "$1" ]; then echo missing; return; fi
+	if command -v stat >/dev/null 2>&1; then stat -c 'uid=%u gid=%g mode=%a' "$1" 2>/dev/null || echo unavailable; else echo present; fi
+}
 uid=$(id -u)
 gid=$(id -g)
-for dir in ` + runnerToolDir + ` ` + runnerCacheDir + `; do
-	if ! check "$dir"; then
-		sudo -n chown "$uid:$gid" "$dir"
-		chmod u+rwx "$dir"
-		check "$dir"
+for dir in ` + toolDir + ` ` + cacheDir + `; do
+	if check "$dir"; then
+		continue
 	fi
+	before=$(describe "$dir")
+	echo "pitlane: runner cache mount $dir is not writable (uid=$uid gid=$gid before=$before); repairing its root" >&2
+	if ! sudo -n chown "$uid:$gid" "$dir"; then
+		echo "pitlane: cannot repair runner cache mount $dir (uid=$uid gid=$gid before=$before): sudo -n chown failed; the runner image needs passwordless sudo or a writable mount root" >&2
+		exit 1
+	fi
+	if ! chmod u+rwx "$dir"; then
+		echo "pitlane: cannot repair runner cache mount $dir (uid=$uid gid=$gid before=$before after=$(describe "$dir")): chmod u+rwx failed" >&2
+		exit 1
+	fi
+	if ! check "$dir"; then
+		echo "pitlane: runner cache mount $dir is still not writable after repair (uid=$uid gid=$gid before=$before after=$(describe "$dir"))" >&2
+		exit 1
+	fi
+	echo "pitlane: repaired runner cache mount $dir (uid=$uid gid=$gid before=$before after=$(describe "$dir"))" >&2
 done
 exec "$1"`
+}
 
 // StartRunner creates and starts an ephemeral runner container in a slot.
 func (p *Pool) StartRunner(ctx context.Context, spec RunnerSpec) (string, error) {
@@ -161,8 +182,9 @@ func runnerContainer(cfg Config, spec RunnerSpec, env []string, cacheVol, toolVo
 		// Verify the cache mount roots as the runner user just before run.sh:
 		// the init container only proves ownership at prepare time, while
 		// volume recreation, Docker copy-up and jobs with sudo can change it.
-		Cmd: []string{"/bin/bash", "-c", runnerEntrypointScript, "pitlane-runner-entrypoint", "/home/runner/run.sh"},
-		Env: env,
+		Entrypoint: []string{"/bin/bash", "-c", runnerEntrypoint(runnerToolDir, runnerCacheDir), "pitlane-runner-entrypoint"},
+		Cmd:        []string{"/home/runner/run.sh"},
+		Env:        env,
 		Labels: map[string]string{
 			LabelManaged: "true", LabelRole: "runner", LabelSlot: strconv.Itoa(slotIdx),
 			LabelTarget: strconv.FormatInt(spec.TargetID, 10), LabelRunner: spec.Name, LabelOwner: spec.Owner,

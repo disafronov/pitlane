@@ -181,13 +181,13 @@ func TestRunnerContainerSpec(t *testing.T) {
 	if string(hc.NetworkMode) != "container:pitlane-slot-2" || hc.Memory != 1024<<20 || hc.CPUShares != 512 || len(hc.Mounts) != 4 {
 		t.Fatalf("host config: %+v", hc)
 	}
-	if len(cc.Entrypoint) != 0 ||
-		!slices.Equal(cc.Cmd, []string{"/bin/bash", "-c", runnerEntrypointScript, "pitlane-runner-entrypoint", "/home/runner/run.sh"}) {
+	if !slices.Equal(cc.Entrypoint, []string{"/bin/bash", "-c", runnerEntrypoint(runnerToolDir, runnerCacheDir), "pitlane-runner-entrypoint"}) ||
+		!slices.Equal(cc.Cmd, []string{"/home/runner/run.sh"}) {
 		t.Fatalf("runner entrypoint %q cmd %q", cc.Entrypoint, cc.Cmd)
 	}
 	for _, want := range []string{runnerToolDir, runnerCacheDir, `sudo -n chown`, "chmod u+rwx", `exec "$1"`} {
-		if !strings.Contains(runnerEntrypointScript, want) {
-			t.Fatalf("runner entrypoint script lacks %q:\n%s", want, runnerEntrypointScript)
+		if !strings.Contains(runnerEntrypoint(runnerToolDir, runnerCacheDir), want) {
+			t.Fatalf("runner entrypoint script lacks %q:\n%s", want, runnerEntrypoint(runnerToolDir, runnerCacheDir))
 		}
 	}
 	spec.Lease.Strict = true
