@@ -165,10 +165,17 @@ jobs take any slot, cheapest wipe first).
 | Downloaded actions | per slot (wiped when the slot changes owner) | `_work/_actions` in `pitlane-slot-N-work` |
 
 The toolchain and package cache volumes are prepared for the runner user
-(`1001:1001`). Before a runner starts, its container checks both mount roots as
-the effective runner user; if a volume was recreated outside Pitlane, Docker
-copy-up or a previous job changed a mount root, Pitlane restores the root
-ownership without touching cached content, then starts the runner.
+(`1001:1001`) and identified by a per-incarnation label, so a volume recreated
+outside Pitlane is prepared again instead of being trusted from a stale memo.
+Before a runner starts, its container checks both mount roots as the effective
+runner user; if a volume was recreated, Docker copy-up or a previous job changed
+a mount root, it restores the root ownership without touching cached content
+and reports the path, effective UID/GID and stat mode if it cannot. The
+official `actions-runner` image provides the passwordless `sudo` this repair
+needs; a custom runner image without it still starts normally while the roots
+are writable, but fails early with that diagnostic when repair is required.
+External volume removal/recreation racing the runner start cannot be made
+atomic with the Docker API; the startup check still restores mount ownership.
 
 `docker build` with the default `docker` driver uses the slot daemon's own
 BuildKit, so its cache stays in the slot (up to the build cache size kept per

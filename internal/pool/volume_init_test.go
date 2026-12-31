@@ -351,3 +351,62 @@ func TestEnsureVolumeMissingWithStaleMemo(t *testing.T) {
 		t.Fatalf("volume creates %d init containers %d, want 1 each: %v", volumeCreates, inits, api.called())
 	}
 }
+
+// A volume replaced externally while its init container is running cannot be
+// locked out atomically; the init result belongs to the old incarnation and
+// the next ensureVolume sees the new identity and prepares it again.
+func TestEnsureVolumeReplacedDuringInit(t *testing.T) {
+	p := newTestPool("owner")
+	var mu sync.Mutex
+	token := "v1"
+	inits := 0
+	api := newDockerAPI(t, p, map[string]http.HandlerFunc{
+		"GET /volumes/v": func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			t := token
+			mu.Unlock()
+			reply(map[string]any{"Name": "v", "Labels": map[string]string{LabelVolume: t}})(w, r)
+		},
+		"POST /containers/create": func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			inits++
+			mu.Unlock()
+			reply(map[string]string{"Id": "init"})(w, r)
+		},
+		"POST /containers/init/start": replyStatus(http.StatusNoContent),
+		"POST /containers/init/wait": func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n := inits
+			if n == 1 {
+				token = "v2"
+			}
+			mu.Unlock()
+			reply(map[string]any{"StatusCode": 0})(w, r)
+		},
+		"DELETE /containers/init": replyStatus(http.StatusNoContent),
+	})
+	if err := p.ensureVolume(context.Background(), "v"); err != nil || !prepared(p, "v") {
+		t.Fatalf("first ensureVolume: %v", err)
+	}
+	p.mu.Lock()
+	stored := p.chowned["v"]
+	p.mu.Unlock()
+	if stored != "v1" {
+		t.Fatalf("prepared identity %q, want v1", stored)
+	}
+	if err := p.ensureVolume(context.Background(), "v"); err != nil {
+		t.Fatalf("second ensureVolume: %v", err)
+	}
+	p.mu.Lock()
+	stored = p.chowned["v"]
+	p.mu.Unlock()
+	if stored != "v2" {
+		t.Fatalf("recreated identity not prepared: %q (%v)", stored, api.called())
+	}
+	mu.Lock()
+	got := inits
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("init containers %d, want 2: %v", got, api.called())
+	}
+}
